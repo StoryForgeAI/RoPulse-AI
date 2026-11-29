@@ -8,13 +8,10 @@ export const OAUTH_COOKIE = "ropulse_oauth";
 const SESSION_MAX_AGE = 60 * 60 * 24 * 7;
 
 export type Plan = "Free" | "Starter" | "Pro" | "Studio";
-export type AccountType = "personal" | "group";
 
 export type SessionUser = {
   id: string;
   username: string;
-  accountType: AccountType;
-  groupId?: string;
   universeId: string;
   universeName: string;
   plan: Plan;
@@ -26,7 +23,6 @@ export type OAuthTokens = {
   accessToken: string;
   refreshToken?: string;
   expiresAt: number;
-  accountType: AccountType;
   scope?: string;
 };
 
@@ -47,7 +43,6 @@ export function demoUser(): SessionUser {
   return {
     id: "",
     username: "Guest developer",
-    accountType: "personal",
     universeId: "",
     universeName: "",
     plan: "Pro",
@@ -129,6 +124,56 @@ export function readOAuth(request: NextRequest): OAuthTokens | null {
   const plain = decryptOAuth(request.cookies.get(OAUTH_COOKIE)?.value);
   if (!plain) return null;
   return verifyPayload<OAuthTokens>(plain);
+}
+
+export type OAuthResolution = { token?: string; refreshed?: OAuthTokens };
+
+/**
+ * Roblox access tokens live about 15 minutes. Refresh before making read-only
+ * calls so an active connection does not silently fall back to "not connected".
+ */
+export async function readValidOAuth(request: NextRequest): Promise<OAuthResolution> {
+  const stored = readOAuth(request);
+  if (!stored?.accessToken) return {};
+  if (stored.expiresAt > Date.now() + 30_000 || !stored.refreshToken) return { token: stored.accessToken };
+
+  const clientId = process.env.ROBLOX_CLIENT_ID;
+  const clientSecret = process.env.ROBLOX_CLIENT_SECRET;
+  if (!clientId || !clientSecret) return { token: stored.accessToken };
+
+  try {
+    const response = await fetch("https://apis.roblox.com/oauth/v1/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: stored.refreshToken,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }).toString(),
+      cache: "no-store",
+    });
+    if (!response.ok) return {};
+    const data = (await response.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
+    if (!data.access_token) return {};
+    return {
+      token: data.access_token,
+      refreshed: {
+        ...stored,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || stored.refreshToken,
+        expiresAt: Date.now() + (data.expires_in ?? 899) * 1000,
+        scope: data.scope || stored.scope,
+      },
+    };
+  } catch {
+    return {};
+  }
 }
 
 function cookieOptions() {

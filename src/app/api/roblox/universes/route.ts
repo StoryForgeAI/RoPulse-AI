@@ -1,33 +1,35 @@
 import { NextRequest, NextResponse } from "next/server";
 import { listUniverses } from "@/lib/roblox";
-import { readOAuth, readSession, type AccountType } from "@/lib/session";
+import { readValidOAuth, setOAuthCookie } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** Lists real experiences owned by the connected account/group, or syncs one Universe ID. */
+/**
+ * Lists only the experiences the user granted to RoPulse AI during Roblox
+ * OAuth v2.0 authorization. There is deliberately no manual Universe ID flow.
+ */
 export async function GET(request: NextRequest) {
-  const url = new URL(request.url);
-  const session = readSession(request);
-  const token = readOAuth(request)?.accessToken;
+  const { token, refreshed } = await readValidOAuth(request);
 
   if (!token) {
     return NextResponse.json(
       {
         connected: false,
         games: [],
-        message: "Connect your Roblox account or group to load the experiences you actually own.",
+        message: "Connect with Roblox and approve the experiences you want RoPulse AI to read.",
         source: "oauth-required",
       },
       { status: 200 },
     );
   }
 
-  const accountType: AccountType = session?.accountType === "group" ? "group" : "personal";
-  const groupId = url.searchParams.get("groupId") || session?.groupId;
-  const userId = session && !session.demo ? session.id : undefined;
-  const universeId = url.searchParams.get("universeId") || undefined;
-
-  const result = await listUniverses({ token, accountType, userId, groupId, universeId });
-  return NextResponse.json(result, { status: 200 });
+  const result = await listUniverses({
+    token,
+    clientId: process.env.ROBLOX_CLIENT_ID,
+    clientSecret: process.env.ROBLOX_CLIENT_SECRET,
+  });
+  const response = NextResponse.json(result, { status: 200 });
+  if (refreshed) setOAuthCookie(response, refreshed);
+  return response;
 }

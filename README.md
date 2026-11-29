@@ -12,9 +12,9 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 - Simple three-step “From leak to fix, every single day.” section
 - Bento feature grid, including **Thumbnail & Icon Generate (`BETA`)** on higher tiers
 - Monthly / Annual pricing toggle — Free $0, Starter $19, Pro $49, Studio $99
-- Roblox login with Personal Account / Roblox Group context selection, numeric Group ID field, and exact OAuth Redirect URLs
-- Authenticated left-sidebar workspace with active navigation, collapse/desktop and mobile drawer, user/workspace context, real experience selector, Universe ID sync, and Logout
-- Real read-only game context fetched server-side from the connected Roblox account or group; no placeholder games and no invented metrics
+- One-step Roblox OAuth v2.0 sign-in with exact Redirect URLs; Roblox itself handles personal and group experience approval
+- Authenticated left-sidebar workspace with active navigation, collapse/desktop and mobile drawer, user context, authorized experience selector, `Refresh / Sync Games`, and Logout
+- Real read-only game context fetched server-side from the universes granted during OAuth; no manual Universe ID entry, no placeholder games and no invented metrics
   - **Chat** — streams live action status, renders real markdown/structured SVG charts, and offers a one-click “Generate Fix Prompt for Claude / Ropilot”
   - **Analytics** — curated, verdict-driven metric cards built only from returned Roblox fields, with explicit unavailable states
   - **Tracking** — live daily series from Day 1 up to Day 30, plan-gated, with Before / After deltas
@@ -28,13 +28,13 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 | Route | Description |
 | --- | --- |
 | `/` | Landing page |
-| `/login` | Roblox login / account context + Redirect URL setup |
+| `/login` | Read-only permission summary, exact Redirect URLs and direct Roblox sign-in |
 | `/dashboard` | Authenticated sidebar workspace (sections via `?tab=chat\|analytics\|tracking\|thumbnail`) |
 | `/analytics`, `/tracking`, `/thumbnail` | Shortcuts into the matching dashboard section |
 | `/api/auth/roblox/login` | Starts Roblox OAuth or the local demo flow |
 | `/api/auth/roblox/callback` | Handles `code` / `state`, exchanges tokens when configured, sets session and encrypted OAuth cookies |
 | `/api/auth/logout` | Clears session/OAuth cookies and returns to `/login` |
-| `/api/roblox/universes` | Lists real owned experiences or syncs a numeric Universe ID |
+| `/api/roblox/universes` | Lists only the experiences granted in Roblox OAuth via `POST /oauth/v1/token/resources` |
 | `/api/roblox/context` | Loads read-only metadata, analytics, monetization, campaigns, thumbnails and tracking for one experience |
 | `/api/chat` | Streams status/answer events; server attaches full game context before calling OpenAI |
 | `/api/thumbnail` | Server-side OpenAI image generation with game context and demo concept fallback |
@@ -56,11 +56,10 @@ Open [http://localhost:3000](http://localhost:3000).
 Demo flow without credentials:
 
 1. Go to `http://localhost:3000/login`
-2. Choose Personal Account or Roblox Group
-3. Click **Continue with Roblox**
-4. A read-only demo session is created and you land on `/dashboard`
+2. Click **Sign in with Roblox**
+3. A read-only demo session is created and you land on `/dashboard`
 
-Without OAuth credentials the dashboard intentionally has **no connected account and no games**. Use **Connect Roblox Account / Group** or enter a real Universe ID and sync it. The AI then states which metrics are unavailable instead of inventing numbers. Chat answers, fix prompts and thumbnail concepts use deterministic fallbacks when OpenAI keys are missing. Add the variables below to enable live providers.
+Without OAuth credentials the dashboard intentionally has **no connected account and no games**. If Roblox returns no granted experiences, the workspace tells you to reconnect and approve experience access in the Roblox authorization screen — it never asks for a Universe ID. The AI states which metrics are unavailable instead of inventing numbers. Chat answers, fix prompts and thumbnail concepts use deterministic fallbacks when OpenAI keys are missing. Add the variables below to enable live providers.
 
 ## Environment variables
 
@@ -71,7 +70,7 @@ See `.env.example`. Never commit real secrets.
 | `ROBLOX_CLIENT_ID` | Roblox OAuth app client ID |
 | `ROBLOX_CLIENT_SECRET` | Roblox OAuth app client secret |
 | `ROBLOX_REDIRECT_URI` | Must exactly match the Redirect URL in Roblox Creator Hub app settings |
-| `ROBLOX_SCOPES` | Space-separated read-only scopes |
+| `ROBLOX_SCOPES` | Space-separated read-only scopes (`openid profile universe:read universe.analytics:read universe.event:read ad.campaign:read developer-product:read game-pass:read thumbnail:read`) |
 | `OPENAI_API_KEY` | Server-side key for chat and image generation |
 | `OPENAI_CHAT_MODEL` | Chat model, e.g. `gpt-4o-mini` |
 | `OPENAI_IMAGE_MODEL` | Image model, e.g. `gpt-image-1` |

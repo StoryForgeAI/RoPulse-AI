@@ -235,57 +235,15 @@
   background: var(--surface-2); color: var(--dim);
   font: 500 9.5px/1 var(--font-mono), monospace; text-transform: uppercase; letter-spacing: .07em;
 }
-.account-options { display: flex; flex-direction: column; gap: 12px; }
-.account-option {
-  display: flex; align-items: center; gap: 14px; width: 100%; padding: 16px;
-  text-align: left; color: var(--text); border: 1px solid var(--border); border-radius: 14px;
-  background: var(--surface-2); transition: border-color .25s ease, background .25s ease, transform .25s var(--ease);
+.connect-steps { display: flex; flex-direction: column; gap: 15px; margin: 0 0 24px; padding: 0; list-style: none; }
+.connect-steps li { display: flex; gap: 11px; align-items: flex-start; color: var(--muted); font-size: 12px; line-height: 1.65; }
+.connect-steps b {
+  display: grid; place-items: center; flex: none; width: 25px; height: 25px; margin-top: 1px;
+  border: 1px solid rgba(63,216,232,.3); border-radius: 8px; background: rgba(63,216,232,.08);
+  color: var(--cyan); font: 700 10px/1 var(--font-mono), monospace;
 }
-.account-option:hover { border-color: rgba(63,216,232,.42); transform: translateY(-2px); }
-.account-option.is-selected {
-  border-color: rgba(63,216,232,.65);
-  background: linear-gradient(100deg, rgba(63,216,232,.08), rgba(91,140,255,.04)), var(--surface-2);
-  box-shadow: inset 0 0 0 1px rgba(63,216,232,.16);
-}
-.account-avatar {
-  display: inline-flex; align-items: center; justify-content: center; flex: none;
-  width: 44px; height: 44px; border-radius: 11px; border: 1px solid var(--border);
-}
-.account-avatar svg { width: 21px; height: 21px; }
-.account-avatar--personal { color: var(--cyan); background: rgba(63,216,232,.08); }
-.account-avatar--group { color: var(--violet); background: rgba(167,139,250,.08); }
-.account-copy { display: flex; flex-direction: column; line-height: 1.45; min-width: 0; }
-.account-copy strong { font-size: 13.5px; font-weight: 700; }
-.account-copy small { color: var(--dim); font-size: 11.5px; }
-.account-check {
-  display: inline-flex; align-items: center; justify-content: center; flex: none; margin-left: auto;
-  width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--border);
-  color: var(--dim); font-size: 11px; font-weight: 700;
-}
-.account-option.is-selected .account-check { background: var(--cyan); border-color: var(--cyan); color: #08111A; }
-.selection-summary {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-  margin: 18px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px;
-  background: #0D0F17; color: var(--muted); font-size: 12px;
-}
-.summary-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 0 4px rgba(52,211,153,.1); }
-.selection-summary strong { color: var(--text); }
-.summary-tag {
-  margin-left: auto; padding: 4px 8px; border: 1px solid rgba(52,211,153,.24); border-radius: 6px;
-  background: rgba(52,211,153,.08); color: var(--emerald);
-  font: 600 9.5px/1 var(--font-mono), monospace;
-}
-.group-id-field { display: flex; flex-direction: column; gap: 7px; margin: -4px 0 18px; }
-.group-id-field > span { color: var(--muted); font-size: 12px; font-weight: 700; }
-.group-id-field input {
-  width: 100%; min-height: 42px; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px;
-  background: #0D0F17; color: var(--text); font-size: 12.5px; outline: none;
-}
-.group-id-field input:focus { border-color: rgba(63,216,232,.5); }
-.group-id-field small { color: var(--dim); font-size: 10.5px; line-height: 1.5; }
-.login-continue { width: 100%; }
-.login-continue.is-disabled { opacity: .45; cursor: not-allowed; }
-.login-fineprint { margin-top: 12px; text-align: center; color: var(--dim); font-size: 11px; }
+.signin-btn { width: 100%; }
+.login-fineprint { margin-top: 12px; text-align: center; color: var(--dim); font-size: 11px; line-height: 1.6; }
 .permission-list { display: flex; flex-direction: column; gap: 17px; }
 .permission-list li { display: flex; gap: 12px; }
 .permission-icon {
@@ -377,8 +335,6 @@
   .hero-actions .btn { width: 100%; }
   .login-main { padding: 48px 0 72px; }
   .login-panel { padding: 22px; }
-  .account-option { padding: 13px; gap: 11px; }
-  .account-avatar { width: 38px; height: 38px; }
   .pricing-grid { grid-template-columns: 1fr; }
   .legal-hero { padding-top: 44px; }
   .legal-card { padding: 22px; }

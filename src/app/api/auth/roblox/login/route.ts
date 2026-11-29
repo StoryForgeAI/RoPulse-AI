@@ -3,16 +3,28 @@ import { signPayload } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-type OAuthState = { account: "personal" | "group"; groupId?: string; issuedAt: number; nonce: string };
+type OAuthState = { issuedAt: number; nonce: string };
 
-const DEFAULT_SCOPES = "user.userinfo universe.analytics universe.events universe.monetization universe.ads";
+/**
+ * Read-only Roblox OAuth scopes. Roblox shows the user which personal or group
+ * experiences these scopes may access during authorization; RoPulse AI never
+ * requests a write scope and never chooses an account on the user's behalf.
+ */
+const DEFAULT_SCOPES = [
+  "openid",
+  "profile",
+  "universe:read",
+  "universe.analytics:read",
+  "universe.event:read",
+  "ad.campaign:read",
+  "developer-product:read",
+  "game-pass:read",
+  "thumbnail:read",
+].join(" ");
 
-/** Starts Roblox OAuth when credentials exist; otherwise starts the local demo flow. */
+/** Starts Roblox OAuth v2.0 when credentials exist; otherwise starts the local demo flow. */
 export async function GET(request: NextRequest) {
   const incoming = new URL(request.url);
-  const account: "personal" | "group" = incoming.searchParams.get("account") === "group" ? "group" : "personal";
-  const groupId = incoming.searchParams.get("groupId")?.replace(/\D/g, "").slice(0, 20) || undefined;
-
   const clientId = process.env.ROBLOX_CLIENT_ID;
   const redirectUri = process.env.ROBLOX_REDIRECT_URI;
 
@@ -21,14 +33,10 @@ export async function GET(request: NextRequest) {
     mock.searchParams.set("code", "mock_code");
     mock.searchParams.set("state", "demo");
     mock.searchParams.set("mock", "1");
-    mock.searchParams.set("account", account);
-    if (groupId) mock.searchParams.set("groupId", groupId);
     return NextResponse.redirect(mock);
   }
 
   const state = signPayload({
-    account,
-    groupId,
     issuedAt: Date.now(),
     nonce: globalThis.crypto.randomUUID(),
   } satisfies OAuthState);

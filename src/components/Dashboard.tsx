@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { showToast } from "@/components/ToastHost";
@@ -9,7 +9,7 @@ import { PLAN_TRACKING_DAYS, type SessionUser } from "@/lib/session";
 
 type Tab = "chat" | "analytics" | "tracking" | "thumbnail";
 type Props = { user: SessionUser; initialTab: Tab; auth?: string; reason?: string };
-type Game = { universeId: string; name: string; rootPlaceId?: string; thumbnailUrl?: string };
+type Game = { universeId: string; name: string; ownerType?: string; thumbnailUrl?: string };
 type GamesState = "loading" | "ready" | "not_connected" | "empty" | "error";
 type ContextBlock = {
   available: boolean;
@@ -125,8 +125,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [gamesState, setGamesState] = useState<GamesState>("loading");
   const [gamesMessage, setGamesMessage] = useState("Loading Roblox experiences…");
   const [selectedId, setSelectedId] = useState("");
-  const [manualId, setManualId] = useState("");
-  const [syncMessage, setSyncMessage] = useState("");
+  const [syncing, setSyncing] = useState(false);
   const [gameContext, setGameContext] = useState<GameContext | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -145,35 +144,47 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     return () => document.body.classList.remove("is-workspace");
   }, []);
 
+  const loadGames = useCallback(async (signal?: AbortSignal) => {
+    setGamesState("loading");
+    setGamesMessage("Loading experiences granted in Roblox OAuth…");
+    try {
+      const response = await fetch("/api/roblox/universes", { signal });
+      const data = (await response.json()) as { connected: boolean; games: Game[]; message: string };
+      if (!response.ok || !data.connected) {
+        setGamesState("not_connected");
+        setGamesMessage(data.message || "Connect with Roblox and approve the experiences you want RoPulse AI to read.");
+        return data;
+      }
+      const granted = data.games ?? [];
+      setGames(granted);
+      setGamesMessage(data.message ?? "");
+      if (granted.length) {
+        setSelectedId((current) => granted.some((game) => game.universeId === current) ? current : granted[0].universeId);
+      } else {
+        setSelectedId("");
+      }
+      setGamesState(granted.length ? "ready" : "empty");
+      return data;
+    } catch (error) {
+      if ((error as Error).name === "AbortError") return null;
+      setGamesState("error");
+      setGamesMessage("Could not load Roblox experiences. Use Refresh / Sync Games or reconnect with Roblox.");
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
-    async function load() {
-      setGamesState("loading");
-      setGamesMessage("Loading Roblox experiences…");
-      try {
-        const params = new URLSearchParams();
-        if (user.accountType === "group") params.set("accountType", "group");
-        if (user.groupId) params.set("groupId", user.groupId);
-        const response = await fetch(`/api/roblox/universes?${params.toString()}`, { signal: controller.signal });
-        const data = (await response.json()) as { connected: boolean; games: Game[]; message: string };
-        if (!response.ok || !data.connected) {
-          setGamesState("not_connected");
-          setGamesMessage(data.message || "Connect your Roblox account or group to load real experiences.");
-          return;
-        }
-        setGames(data.games ?? []);
-        setGamesMessage(data.message ?? "");
-        if (data.games?.length) setSelectedId((current) => current || data.games[0].universeId);
-        setGamesState(data.games?.length ? "ready" : "empty");
-      } catch (error) {
-        if ((error as Error).name === "AbortError") return;
-        setGamesState("error");
-        setGamesMessage("Could not load Roblox experiences. Try syncing a Universe ID.");
-      }
-    }
-    void load();
+    void loadGames(controller.signal);
     return () => controller.abort();
-  }, [user.accountType, user.groupId, user.demo]);
+  }, [loadGames]);
+
+  async function refreshGames() {
+    setSyncing(true);
+    const data = await loadGames();
+    setSyncing(false);
+    if (data?.message) showToast(data.message);
+  }
 
   useEffect(() => {
     if (!selectedId) {
@@ -193,40 +204,6 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const selectedGame = games.find((game) => game.universeId === selectedId);
   const trackingDays = PLAN_TRACKING_DAYS[user.plan];
   const contextLabel = selectedGame ? `${selectedGame.name} · ${selectedGame.universeId}` : "No experience selected";
-
-  async function syncUniverse() {
-    const id = manualId.replace(/\D/g, "").slice(0, 20);
-    if (!id) {
-      setSyncMessage("Enter a numeric Roblox Universe ID.");
-      return;
-    }
-    setSyncMessage("Syncing experience from Roblox…");
-    try {
-      const params = new URLSearchParams({ universeId: id });
-      if (user.groupId) params.set("groupId", user.groupId);
-      const response = await fetch(`/api/roblox/universes?${params.toString()}`);
-      const data = (await response.json()) as { connected: boolean; games: Game[]; message: string };
-      if (!response.ok || !data.connected) {
-        setGamesState("not_connected");
-        setSyncMessage("Connect Roblox Account / Group before syncing a Universe ID.");
-        return;
-      }
-      if (!data.games?.length) {
-        setSyncMessage(data.message || "Roblox returned no experience for that ID.");
-        return;
-      }
-      const game = data.games[0];
-      setGames((current) => [...current.filter((item) => item.universeId !== game.universeId), game]);
-      setSelectedId(game.universeId);
-      setGamesState("ready");
-      setGamesMessage(data.message);
-      setSyncMessage(`Synced ${game.name}.`);
-      setManualId("");
-      showToast("Real Roblox experience synced.");
-    } catch {
-      setSyncMessage("Sync failed. Check the Universe ID and your connection.");
-    }
-  }
 
   async function runChat(message: string, mode: "answer" | "fix-prompt", assistantId?: number) {
     const update = (patch: Partial<ChatMessage>) => {
@@ -359,29 +336,43 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
           <span className="ws-avatar">{(user.username || "G").charAt(0).toUpperCase()}</span>
           <div className="ws-identity-copy">
             <strong>{user.username}</strong>
-            <small>{user.demo ? "Local demo · not connected" : user.accountType === "group" ? `Roblox Group · ${user.groupId || "ID required"}` : "Personal Roblox Account"}</small>
+            <small>{user.demo ? "Local demo · not connected" : "Roblox OAuth · personal + group access"}</small>
           </div>
         </div>
 
         <div className="ws-game-block">
-          <span className="ws-label">Active experience</span>
+          <span className="ws-label">Authorized experience</span>
           {gamesState === "ready" ? (
             <select className="ws-game-select" value={selectedId} onChange={(event) => setSelectedId(event.target.value)} aria-label="Active Roblox experience">
-              {games.map((game) => <option key={game.universeId} value={game.universeId}>{game.name} · {game.universeId}</option>)}
+              {games.map((game) => (
+                <option key={game.universeId} value={game.universeId}>
+                  {game.name}{game.ownerType ? ` · ${game.ownerType}` : ""} · {game.universeId}
+                </option>
+              ))}
             </select>
           ) : (
-            <span className="ws-no-game">{gamesState === "loading" ? "Loading…" : gamesMessage}</span>
+            <span className="ws-no-game">{gamesState === "loading" ? "Loading granted experiences…" : gamesMessage}</span>
           )}
-          <label className="ws-sync">
-            <span>Universe ID / sync games</span>
-            <div className="ws-sync-row">
-              <input inputMode="numeric" value={manualId} onChange={(event) => setManualId(event.target.value)} placeholder="Real Roblox Universe ID" aria-label="Roblox Universe ID" />
-              <button type="button" onClick={() => void syncUniverse()}>Sync</button>
+          <div className="ws-sync">
+            <button className="ws-sync-btn" type="button" disabled={syncing || gamesState === "loading"} onClick={() => void refreshGames()}>
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M16.5 7A6.8 6.8 0 0 0 5 5.4L3 7.5m0-4v4h4M3.5 13a6.8 6.8 0 0 0 11.5 1.6l2-2.1m0 4v-4h-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              {syncing ? "Syncing…" : "Refresh / Sync Games"}
+            </button>
+            <small>Uses only the experiences you approved in Roblox OAuth. No Universe ID needed.</small>
+          </div>
+          {(gamesState === "not_connected" || gamesState === "empty" || gamesState === "error") && (
+            <div className="ws-oauth-note">
+              <span>
+                {gamesState === "empty"
+                  ? "No experiences were granted yet. Reconnect and approve at least one experience in Roblox OAuth."
+                  : gamesMessage}
+              </span>
+              <a className="btn btn-primary btn-sm ws-connect" href="/login">
+                {gamesState === "not_connected" ? "Connect with Roblox" : "Reconnect with Roblox"}
+              </a>
             </div>
-            {syncMessage && <small>{syncMessage}</small>}
-          </label>
-          {(gamesState === "not_connected" || gamesState === "empty") && (
-            <a className="btn btn-primary btn-sm ws-connect" href="/login">Connect Roblox Account / Group</a>
           )}
         </div>
 
@@ -429,7 +420,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                 <h2>Main AI diagnosis &amp; prompt builder</h2>
                 <p>Every answer is grounded in the selected experience’s real read-only Roblox context.</p>
               </div>
-              <span className="panel-hint">{selectedGame ? selectedGame.universeId : "No game synced"}</span>
+              <span className="panel-hint">{selectedGame ? selectedGame.universeId : "No experience selected"}</span>
             </div>
 
             <div className="chat-suggestions">
@@ -441,7 +432,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               {messages.length === 0 && (
                 <div className="chat-empty">
                   <span className="chat-empty-icon">✦</span>
-                  <strong>{selectedGame ? `Working on ${selectedGame.name}` : "Sync a real experience to begin"}</strong>
+                  <strong>{selectedGame ? `Working on ${selectedGame.name}` : "Select an authorized experience to begin"}</strong>
                   <p>{selectedGame ? "Ask a growth question. The server attaches metadata, analytics, monetization, campaigns, thumbnails and tracking before answering." : gamesMessage}</p>
                 </div>
               )}
@@ -491,17 +482,11 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                 rows={2}
               />
               <div className="chat-composer-footer">
-                <label className="composer-select">
-                  <span>Context</span>
-                  <select value={user.accountType} disabled aria-label="Connected account context">
-                    <option value="personal">Personal Roblox Account</option>
-                    <option value="group">Roblox Group</option>
-                  </select>
-                </label>
+                <span className="composer-oauth">Roblox OAuth · authorized experiences</span>
                 <label className="composer-select">
                   <span>Experience</span>
                   <select value={selectedId} onChange={(event) => setSelectedId(event.target.value)} aria-label="Chat experience context">
-                    {games.length ? games.map((game) => <option key={game.universeId} value={game.universeId}>{game.name}</option>) : <option value="">No synced experience</option>}
+                    {games.length ? games.map((game) => <option key={game.universeId} value={game.universeId}>{game.name}</option>) : <option value="">No experience selected</option>}
                   </select>
                 </label>
                 <button type="button" className="btn btn-primary chat-send" disabled={!input.trim() || Boolean(actionStep)} onClick={send}>Send</button>
@@ -515,7 +500,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
             <div className="ws-panel-head">
               <div>
                 <h2>Curated analytics</h2>
-                <p>{selectedGame ? `Read-only metrics for ${selectedGame.name}.` : "Select a synced experience to load metrics."}</p>
+                <p>{selectedGame ? `Read-only metrics for ${selectedGame.name}.` : "Select an authorized experience to load metrics."}</p>
               </div>
               <span className="panel-hint">No invented values</span>
             </div>
@@ -534,7 +519,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                     <div className="metric-score"><span className="metric-score-label">Quality</span><strong>{verdict.score}</strong></div>
                     <p className="metric-why">
                       <span>Why it matters</span>
-                      {block?.available ? field.why : `Unavailable — ${block?.reason ?? "select a synced experience"}.`}
+                      {block?.available ? field.why : `Unavailable — ${block?.reason ?? "select an authorized experience"}.`}
                     </p>
                     {block?.source && <small className="metric-source">{block.source}</small>}
                   </article>

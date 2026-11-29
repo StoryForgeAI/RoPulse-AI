@@ -1,8 +1,6 @@
 "use client";
 
-import { useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
-import { showToast } from "@/components/ToastHost";
 import { LOCAL_CALLBACK_URL, NON_AFFILIATION, PROD_CALLBACK_URL } from "@/lib/site";
 
 const permissions = [
@@ -15,7 +13,7 @@ const permissions = [
   },
   {
     title: "Full experience analytics — read-only",
-    text: "Player behavior, retention and drop-off for every connected experience.",
+    text: "Player behavior, retention and drop-off for every experience you approve.",
     icon: <path d="M4 18V6m0 12h16M8 15v-4m4 4V8m4 7v-6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />,
   },
   {
@@ -42,13 +40,6 @@ const permissions = [
 ];
 
 export default function LoginPage() {
-  const [account, setAccount] = useState<"personal" | "group">("personal");
-  const [groupId, setGroupId] = useState("");
-  const label = account === "group" ? "Roblox Group" : "Personal Roblox Account";
-  const cleanGroupId = groupId.replace(/\D/g, "").slice(0, 20);
-  const canContinue = account === "personal" || Boolean(cleanGroupId);
-  const mockHref = `/api/auth/roblox/login?account=${account}${account === "group" && cleanGroupId ? `&groupId=${cleanGroupId}` : ""}`;
-
   return (
     <main className="login-main">
       <section className="container" aria-labelledby="login-title">
@@ -58,115 +49,19 @@ export default function LoginPage() {
             Secure, read-only connection
           </span>
           <h1 id="login-title">
-            Choose what to <span className="text-gradient wave">connect</span>.
+            Connect your <span className="text-gradient wave">experiences</span>.
           </h1>
           <p>
-            Pick your personal Roblox account or a Roblox Group. RoPulse AI only reads analytics and campaign
-            data — it never changes anything in your Roblox account.
+            Sign in once with Roblox OAuth 2.0 and choose which personal or group experiences RoPulse AI may read.
+            There is no account-type setup here and no write access — Roblox handles the permission screen.
           </p>
         </div>
 
         <div className="login-grid">
-          <div className="login-panel reveal">
-            <div className="panel-heading">
-              <h2>1. Select an account type</h2>
-              <span className="panel-hint">Preview</span>
-            </div>
-
-            <div className="account-options" role="group" aria-label="Account type">
-              <button
-                className={`account-option${account === "personal" ? " is-selected" : ""}`}
-                type="button"
-                data-account="personal"
-                aria-pressed={account === "personal"}
-                onClick={() => setAccount("personal")}
-              >
-                <span className="account-avatar account-avatar--personal" aria-hidden="true">
-                  <svg viewBox="0 0 24 24">
-                    <circle cx="12" cy="8" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.8" />
-                    <path d="M4.5 20a7.5 7.5 0 0 1 15 0" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-                  </svg>
-                </span>
-                <span className="account-copy">
-                  <strong>Personal Account</strong>
-                  <small>Your own games and analytics</small>
-                </span>
-                <span className="account-check" aria-hidden="true">
-                  ✓
-                </span>
-              </button>
-
-              <button
-                className={`account-option${account === "group" ? " is-selected" : ""}`}
-                type="button"
-                data-account="group"
-                aria-pressed={account === "group"}
-                onClick={() => setAccount("group")}
-              >
-                <span className="account-avatar account-avatar--group" aria-hidden="true">
-                  <svg viewBox="0 0 24 24">
-                    <circle cx="9" cy="9" r="3" fill="none" stroke="currentColor" strokeWidth="1.8" />
-                    <circle cx="16.5" cy="10" r="2.4" fill="none" stroke="currentColor" strokeWidth="1.8" />
-                    <path d="M3.5 19a5.5 5.5 0 0 1 11 0m1.5-6.2a4.8 4.8 0 0 1 5.5 4.7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-                  </svg>
-                </span>
-                <span className="account-copy">
-                  <strong>Roblox Group</strong>
-                  <small>Group-owned experiences and studio data</small>
-                </span>
-                <span className="account-check" aria-hidden="true">
-                  ✓
-                </span>
-              </button>
-            </div>
-
-            <div className="selection-summary">
-              <span className="summary-dot" aria-hidden="true" />
-              <span>
-                Selected: <strong>{label}</strong>
-              </span>
-              <span className="summary-tag">Read-only</span>
-            </div>
-
-            {account === "group" && (
-              <label className="group-id-field">
-                <span>Roblox Group ID</span>
-                <input
-                  inputMode="numeric"
-                  value={groupId}
-                  onChange={(event) => setGroupId(event.target.value)}
-                  placeholder="Numeric Roblox Group ID"
-                  aria-label="Roblox Group ID"
-                />
-                <small>Required to load experiences owned by this group. We only read data.</small>
-              </label>
-            )}
-
-            <a
-              className={`btn btn-primary btn-lg login-continue${canContinue ? "" : " is-disabled"}`}
-              href={mockHref}
-              aria-disabled={!canContinue}
-              onClick={(event) => {
-                if (!canContinue) {
-                  event.preventDefault();
-                  showToast("Enter a numeric Roblox Group ID first.");
-                  return;
-                }
-                showToast("Local OAuth simulation starting. No data leaves your browser.");
-              }}
-            >
-              <svg className="btn-icon" viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M10 2.4 17.3 6.6v6.8L10 17.6 2.7 13.4V6.6L10 2.4Zm0 2.9L5.1 8.1v3.8L10 14.7l4.9-2.8V8.1L10 5.3Z" />
-              </svg>
-              Continue with Roblox
-            </a>
-            <p className="login-fineprint">Without OAuth credentials configured, this starts a local read-only demo session. No data leaves your machine.</p>
-          </div>
-
           <aside className="login-panel reveal" aria-labelledby="permissions-title">
             <div className="panel-heading">
-              <h2 id="permissions-title">2. What we can read</h2>
-              <span className="panel-hint">No write access</span>
+              <h2 id="permissions-title">1. Read-only access</h2>
+              <span className="panel-hint">No write scopes</span>
             </div>
             <ul className="permission-list">
               {permissions.map((permission) => (
@@ -183,18 +78,39 @@ export default function LoginPage() {
             </ul>
             <div className="cannot-box">
               <strong>We cannot:</strong> post, publish, or edit experiences; change ads or thumbnails; modify your
-              account; or add artificial players. Every action is read-only.
+              account; or add artificial players. Every action is read-only and ToS-safe.
             </div>
           </aside>
+
+          <div className="login-panel reveal" aria-labelledby="connect-title">
+            <div className="panel-heading">
+              <h2 id="connect-title">2. Sign in with Roblox</h2>
+              <span className="panel-hint">OAuth v2.0</span>
+            </div>
+            <ol className="connect-steps">
+              <li><b>1</b><span>Add the exact Redirect URL below to your Roblox OAuth 2.0 app settings.</span></li>
+              <li><b>2</b><span>Click the button. Roblox will show your eligible personal and group experiences.</span></li>
+              <li><b>3</b><span>Approve the experiences you want RoPulse AI to read. Only those games appear in the workspace.</span></li>
+            </ol>
+            <a className="btn btn-primary btn-lg signin-btn" href="/api/auth/roblox/login">
+              <svg className="btn-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 2.4 17.3 6.6v6.8L10 17.6 2.7 13.4V6.6L10 2.4Zm0 2.9L5.1 8.1v3.8L10 14.7l4.9-2.8V8.1L10 5.3Z" />
+              </svg>
+              Sign in with Roblox
+            </a>
+            <p className="login-fineprint">
+              Without OAuth credentials configured, this starts a local read-only demo session with no Roblox data.
+            </p>
+          </div>
         </div>
 
         <section className="setup-panel reveal" aria-labelledby="redirect-title">
           <div className="panel-heading">
-            <h2 id="redirect-title">Roblox OAuth setup</h2>
-            <span className="panel-hint">Copy into app settings</span>
+            <h2 id="redirect-title">3. Exact Redirect URL</h2>
+            <span className="panel-hint">Copy into Roblox settings</span>
           </div>
           <p className="setup-intro">
-            Paste the exact Redirect URL below into your Roblox OAuth 2.0 App settings. Roblox requires an exact
+            Paste the URL for your environment into your Roblox OAuth 2.0 App settings. Roblox requires an exact
             match, including protocol, host and path.
           </p>
           <div className="redirect-list">

@@ -1,6 +1,6 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { contextToPrompt, loadGameContext } from "@/lib/roblox";
-import { PLAN_TRACKING_DAYS, readOAuth, readSession } from "@/lib/session";
+import { PLAN_TRACKING_DAYS, readSession, readValidOAuth, setOAuthCookie } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -77,7 +77,7 @@ function demoAnswer(message: string, context: Awaited<ReturnType<typeof loadGame
       `### ${context.name || "No experience selected"}`,
       "**No connected Roblox account yet.** RoPulse AI cannot inspect analytics, monetization, campaigns, thumbnails or tracking without a read-only OAuth connection.",
       "",
-      "- Connect Roblox Account / Group from the login page, or enter a real Universe ID and sync games in the sidebar.",
+      "- Sign in with Roblox and approve the experiences you want RoPulse AI to read on Roblox's authorization screen.",
       "- No numbers are shown because no Roblox data was returned.",
       "",
       `**Unavailable:** ${unavailableSummary(context)}`,
@@ -86,7 +86,7 @@ function demoAnswer(message: string, context: Awaited<ReturnType<typeof loadGame
   if (!context.universeId) {
     return [
       "### No experience selected",
-      "**Sync a real Roblox experience first.** Choose one from the connected account or enter its Universe ID in the sidebar.",
+      "**Choose an authorized Roblox experience first.** Select one of the experiences you approved in Roblox OAuth.",
       "",
       `**Unavailable:** ${unavailableSummary(context)}`,
     ].join("\n");
@@ -168,6 +168,8 @@ export async function POST(request: NextRequest) {
   const message = typeof body.message === "string" ? body.message.trim() : "";
   if (!message) return new Response("A message is required.", { status: 400 });
   const mode: Mode = body.mode === "fix-prompt" ? "fix-prompt" : "answer";
+  const session = readSession(request);
+  const { token, refreshed } = await readValidOAuth(request);
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -186,16 +188,9 @@ export async function POST(request: NextRequest) {
         send("step", { message: "Fetching game analytics..." });
         await pause(120);
 
-        const session = readSession(request);
-        const token = readOAuth(request)?.accessToken;
         const universeId = (body.context?.universeId || "").replace(/\D/g, "").slice(0, 20);
         const days = session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 7;
-        const context = await loadGameContext({
-          universeId,
-          token,
-          accountType: session?.accountType === "group" ? "group" : "personal",
-          days,
-        });
+        const context = await loadGameContext({ universeId, token, days });
         const promptContext = contextToPrompt(context);
         send("context", { universeId, name: context.name, connected: context.connected });
 
@@ -235,7 +230,7 @@ export async function POST(request: NextRequest) {
     },
   });
 
-  return new Response(stream, {
+  const response = new NextResponse(stream, {
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -243,4 +238,6 @@ export async function POST(request: NextRequest) {
       "x-accel-buffering": "no",
     },
   });
+  if (refreshed) setOAuthCookie(response, refreshed);
+  return response;
 }

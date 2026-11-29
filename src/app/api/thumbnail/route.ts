@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { contextToPrompt, loadGameContext } from "@/lib/roblox";
-import { PLAN_TRACKING_DAYS, readOAuth, readSession } from "@/lib/session";
+import { PLAN_TRACKING_DAYS, readSession, readValidOAuth, setOAuthCookie } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,24 +43,25 @@ export async function POST(request: NextRequest) {
   if (!idea) return NextResponse.json({ error: "Describe the thumbnail or icon concept first." }, { status: 400 });
 
   const session = readSession(request);
+  const { token, refreshed } = await readValidOAuth(request);
+  const withRefresh = (response: NextResponse) => (refreshed ? setOAuthCookie(response, refreshed) : response);
   const universeId = (body.universeId || "").replace(/\D/g, "").slice(0, 20);
   const gameContext = universeId
     ? await loadGameContext({
         universeId,
-        token: readOAuth(request)?.accessToken,
-        accountType: session?.accountType === "group" ? "group" : "personal",
+        token,
         days: session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 7,
       })
     : null;
   const gameFacts = gameContext ? `\n\nRead-only game context:\n${contextToPrompt(gameContext)}` : "";
 
   if (!process.env.OPENAI_API_KEY) {
-    return NextResponse.json({
+    return withRefresh(NextResponse.json({
       images: [],
       concepts: demoConcepts(idea),
       demo: true,
       note: "Beta demo preview — add OPENAI_API_KEY and OPENAI_IMAGE_MODEL to generate real images.",
-    });
+    }));
   }
 
   const prompt = `Create a Roblox game thumbnail / app icon concept for: ${idea}. Requirements: high-CTR composition, one clear focal point, clean dark tech palette with blue-to-cyan accents, strong contrast at small sizes, no text, no logos, no bots or ToS-risky content, polished game-art quality, square composition. Base any game-specific decisions only on this context; if a metric is unavailable, do not imply it.${gameFacts}`;
@@ -83,10 +84,10 @@ export async function POST(request: NextRequest) {
 
     if (!response.ok) {
       const detail = await response.text();
-      return NextResponse.json(
+      return withRefresh(NextResponse.json(
         { error: "Image generation failed.", detail: detail.slice(0, 240) },
         { status: 502 },
-      );
+      ));
     }
 
     const data = (await response.json()) as {
@@ -96,10 +97,15 @@ export async function POST(request: NextRequest) {
       item.b64_json ? `data:image/png;base64,${item.b64_json}` : item.url ?? "",
     ).filter(Boolean);
 
-    if (!images.length) return NextResponse.json({ error: "Image generation returned no image." }, { status: 502 });
+    if (!images.length) {
+      return withRefresh(NextResponse.json({ error: "Image generation returned no image." }, { status: 502 }));
+    }
 
-    return NextResponse.json({ images, concepts: [], demo: false });
+    return withRefresh(NextResponse.json({ images, concepts: [], demo: false }));
   } catch {
-    return NextResponse.json({ error: "Could not reach the image provider. Check OPENAI_API_KEY and OPENAI_IMAGE_MODEL." }, { status: 502 });
+    return withRefresh(NextResponse.json(
+      { error: "Could not reach the image provider. Check OPENAI_API_KEY and OPENAI_IMAGE_MODEL." },
+      { status: 502 },
+    ));
   }
 }

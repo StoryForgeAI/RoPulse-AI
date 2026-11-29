@@ -3,12 +3,11 @@
  * Every endpoint is a GET/POST that never writes to Roblox. When an endpoint is
  * unavailable, the block is explicitly marked unavailable — no placeholder data.
  */
-import type { AccountType } from "@/lib/session";
-
 export type Game = {
   universeId: string;
   name: string;
   rootPlaceId?: string;
+  ownerType?: string;
   thumbnailUrl?: string;
 };
 
@@ -105,101 +104,138 @@ async function fetchThumbnails(ids: string[]): Promise<Map<string, string>> {
   return map;
 }
 
+function chunkIds(ids: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let index = 0; index < ids.length; index += size) chunks.push(ids.slice(index, index + size));
+  return chunks;
+}
+
+/** Public, read-only game metadata. Never used to discover which games are authorized. */
+async function fetchGameDetails(ids: string[]): Promise<Map<string, { name: string; rootPlaceId: string }>> {
+  const details = new Map<string, { name: string; rootPlaceId: string }>();
+  for (const group of chunkIds(ids, 50)) {
+    const result = await getJson(`https://games.roblox.com/v1/games?universeIds=${group.join(",")}`);
+    const rows = Array.isArray(asRecord(result.data).data) ? (asRecord(result.data).data as unknown[]) : [];
+    for (const raw of rows) {
+      const item = asRecord(raw);
+      const universeId = String(item.id ?? item.universeId ?? "").replace(/\D/g, "");
+      if (!universeId) continue;
+      details.set(universeId, {
+        name: String(item.name ?? ""),
+        rootPlaceId: String(asRecord(item.rootPlace).id ?? item.rootPlaceId ?? ""),
+      });
+    }
+  }
+  return details;
+}
+
+/**
+ * Roblox OAuth v2.0 resource introspection. The user selects personal or group
+ * experiences on Roblox's authorization screen; this endpoint tells us exactly
+ * which universes were granted. No owner type or ID is guessed locally.
+ */
+async function fetchAuthorizedUniverses(
+  token: string,
+  clientId?: string,
+  clientSecret?: string,
+): Promise<{ ok: boolean; status: number; ids: string[]; owners: Map<string, string> }> {
+  const owners = new Map<string, string>();
+  if (!clientId || !clientSecret) return { ok: false, status: 0, ids: [], owners };
+
+  const result = await getJson("https://apis.roblox.com/oauth/v1/token/resources", undefined, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ token, client_id: clientId, client_secret: clientSecret }).toString(),
+  });
+  if (!result.ok) return { ok: false, status: result.status, ids: [], owners };
+
+  const infos = Array.isArray(asRecord(result.data).resource_infos)
+    ? (asRecord(result.data).resource_infos as unknown[])
+    : [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of infos) {
+    const info = asRecord(raw);
+    const ownerType = String(asRecord(info.owner).type ?? "");
+    const resources = asRecord(info.resources);
+    const universe = asRecord(resources.universe);
+    const values = Array.isArray(universe.ids) ? universe.ids : [];
+    for (const value of values) {
+      const universeId = String(value).replace(/\D/g, "").slice(0, 20);
+      if (!universeId || seen.has(universeId)) continue;
+      seen.add(universeId);
+      ids.push(universeId);
+      if (ownerType) owners.set(universeId, ownerType);
+    }
+  }
+
+  return { ok: true, status: result.status, ids, owners };
+}
+
 export async function listUniverses(args: {
   token?: string;
-  accountType: AccountType;
-  userId?: string;
-  groupId?: string;
-  universeId?: string;
+  clientId?: string;
+  clientSecret?: string;
 }): Promise<{ connected: boolean; games: Game[]; message: string; source: string }> {
-  const { token, accountType, userId, groupId } = args;
-  const manualId = args.universeId?.replace(/\D/g, "").slice(0, 20) || "";
+  const { token, clientId, clientSecret } = args;
 
   if (!token) {
     return {
       connected: false,
       games: [],
-      message: "Connect your Roblox account or group to load the experiences you actually own.",
+      message: "Connect with Roblox and approve the experiences you want RoPulse AI to read.",
       source: "oauth-required",
     };
   }
 
-  let games: Game[] = [];
-  let source = "";
-
-  if (manualId) {
-    const cloud = await getJson(`https://apis.roblox.com/cloud/v2/universes/${manualId}`, token);
-    const legacy = cloud.ok ? null : await getJson(`https://develop.roblox.com/v1/universes/${manualId}`, token);
-    const payload = asRecord(cloud.data ?? legacy?.data);
-    const name = String(payload.name ?? payload.Name ?? "");
-    if (name) {
-      games = [{ universeId: manualId, name, rootPlaceId: String(payload.rootPlaceId ?? payload.RootPlaceId ?? "") }];
-      source = cloud.ok ? "Open Cloud universes/{id}" : "develop universes/{id}";
-    } else {
-      return {
-        connected: true,
-        games: [],
-        message: `Roblox did not return an experience for Universe ID ${manualId}. Check the ID and try again.`,
-        source: "not-found",
-      };
-    }
-  } else if (accountType === "group" && groupId) {
-    const result = await getJson(
-      `https://games.roblox.com/v2/groups/${groupId}/games?accessFilter=All&limit=100&sortOrder=Asc`,
-      token,
-    );
-    const rows = Array.isArray(asRecord(result.data).data) ? (asRecord(result.data).data as unknown[]) : [];
-    games = rows.map((raw) => {
-      const item = asRecord(raw);
-      return {
-        universeId: String(item.universeId ?? ""),
-        name: String(item.name ?? "Untitled experience"),
-        rootPlaceId: String(item.id ?? ""),
-      };
-    }).filter((game) => game.universeId);
-    source = "games/v2/groups/{groupId}/games";
-  } else if (userId) {
-    const result = await getJson(
-      `https://games.roblox.com/v2/users/${userId}/games?accessFilter=All&limit=50&sortOrder=Asc`,
-      token,
-    );
-    const rows = Array.isArray(asRecord(result.data).data) ? (asRecord(result.data).data as unknown[]) : [];
-    games = rows.map((raw) => {
-      const item = asRecord(raw);
-      return {
-        universeId: String(item.universeId ?? ""),
-        name: String(item.name ?? "Untitled experience"),
-        rootPlaceId: String(item.id ?? ""),
-      };
-    }).filter((game) => game.universeId);
-    source = "games/v2/users/{userId}/games";
-  } else {
+  const authorized = await fetchAuthorizedUniverses(token, clientId, clientSecret);
+  if (!authorized.ok) {
     return {
       connected: true,
       games: [],
-      message: "Enter a Roblox Universe ID to sync an experience, or reconnect to load your owned games.",
-      source: "manual-entry",
+      message: authorized.status
+        ? `Roblox could not return authorized experiences (status ${authorized.status}). Reconnect with Roblox and grant experience access again.`
+        : "Roblox OAuth app credentials are missing on the server. Reconnect after configuring ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET.",
+      source: "oauth-resources-error",
     };
   }
 
-  const thumbnails = await fetchThumbnails(games.map((game) => game.universeId));
-  games = games.map((game) => ({ ...game, thumbnailUrl: thumbnails.get(game.universeId) }));
+  if (!authorized.ids.length) {
+    return {
+      connected: true,
+      games: [],
+      message: "Roblox returned no experience access. Reconnect with Roblox and approve at least one personal or group experience on the authorization screen.",
+      source: "oauth-resources",
+    };
+  }
+
+  const [details, thumbnails] = await Promise.all([
+    fetchGameDetails(authorized.ids),
+    fetchThumbnails(authorized.ids),
+  ]);
+  const games: Game[] = authorized.ids.map((universeId) => ({
+    universeId,
+    name: details.get(universeId)?.name || `Roblox experience ${universeId}`,
+    rootPlaceId: details.get(universeId)?.rootPlaceId || undefined,
+    ownerType: authorized.owners.get(universeId),
+    thumbnailUrl: thumbnails.get(universeId),
+  }));
 
   return {
     connected: true,
     games,
-    message: games.length ? `${games.length} experience${games.length === 1 ? "" : "s"} synced from Roblox.` : "No experiences were returned for this account. Enter a Universe ID to sync one.",
-    source,
+    message: `${games.length} authorized experience${games.length === 1 ? "" : "s"} loaded from Roblox OAuth.`,
+    source: "oauth/v1/token/resources + games/v1/games",
   };
 }
 
 export async function loadGameContext(args: {
   universeId: string;
   token?: string;
-  accountType: AccountType;
   days: number;
 }): Promise<GameContext> {
-  const { universeId, token, accountType, days } = args;
+  const { universeId, token, days } = args;
   const context: GameContext = {
     universeId,
     name: "",
@@ -227,6 +263,7 @@ export async function loadGameContext(args: {
   if (cloud.ok || legacy?.ok) {
     const payload = asRecord(cloud.data ?? legacy?.data);
     context.name = String(payload.name ?? payload.Name ?? "Connected experience");
+    const owner = asRecord(payload.owner);
     context.metadata = {
       available: true,
       source: cloud.ok ? "Open Cloud universes/{id}" : "develop universes/{id}",
@@ -234,7 +271,7 @@ export async function loadGameContext(args: {
         universeId,
         name: context.name,
         rootPlaceId: String(payload.rootPlaceId ?? payload.RootPlaceId ?? "unavailable"),
-        owner: accountType === "group" ? "Roblox Group" : "Personal Roblox Account",
+        ...(owner.name ? { owner: String(owner.name) } : {}),
       },
       series: [],
     };

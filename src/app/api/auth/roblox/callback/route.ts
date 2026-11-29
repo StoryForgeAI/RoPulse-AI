@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { demoUser, setOAuthCookie, setSessionCookie, verifyPayload, type AccountType } from "@/lib/session";
+import { demoUser, setOAuthCookie, setSessionCookie, verifyPayload } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-type OAuthState = { account: AccountType; groupId?: string; issuedAt: number; nonce: string };
-type RobloxUserInfo = { id?: number | string; name?: string; preferred_username?: string; nickname?: string };
+type OAuthState = { issuedAt: number; nonce: string };
+type RobloxUserInfo = { sub?: string; id?: number | string; name?: string; preferred_username?: string; nickname?: string };
 
 function dashboardRedirect(origin: string, auth: string, reason?: string) {
   const target = new URL("/dashboard", origin);
@@ -20,12 +20,10 @@ export async function GET(request: NextRequest) {
   const stateParam = incoming.searchParams.get("state") ?? "";
   const error = incoming.searchParams.get("error") ?? "";
   const mock = incoming.searchParams.get("mock") === "1";
-  const accountParam: AccountType = incoming.searchParams.get("account") === "group" ? "group" : "personal";
-  const groupIdParam = incoming.searchParams.get("groupId")?.replace(/\D/g, "").slice(0, 20);
 
   if (error) {
     const response = NextResponse.redirect(dashboardRedirect(incoming.origin, "error", error.slice(0, 120)));
-    return setSessionCookie(response, { ...demoUser(), accountType: accountParam, groupId: groupIdParam });
+    return setSessionCookie(response, demoUser());
   }
 
   const clientId = process.env.ROBLOX_CLIENT_ID;
@@ -34,7 +32,7 @@ export async function GET(request: NextRequest) {
 
   if (mock || !clientId || !clientSecret || !redirectUri || !code || !stateParam) {
     const response = NextResponse.redirect(dashboardRedirect(incoming.origin, code || mock ? "demo" : "ready"));
-    return setSessionCookie(response, { ...demoUser(), accountType: accountParam, groupId: groupIdParam });
+    return setSessionCookie(response, demoUser());
   }
 
   const state = verifyPayload<OAuthState>(stateParam);
@@ -77,15 +75,13 @@ export async function GET(request: NextRequest) {
 
     if (!userResponse.ok) throw new Error("User info request failed");
     const info = (await userResponse.json()) as RobloxUserInfo;
-    const username = info.preferred_username || info.name || info.nickname || `Roblox_${info.id ?? "User"}`;
+    const username = info.preferred_username || info.name || info.nickname || `Roblox_${info.sub ?? info.id ?? "User"}`;
 
     const response = NextResponse.redirect(dashboardRedirect(incoming.origin, "live"));
     setSessionCookie(response, {
       ...demoUser(),
-      id: String(info.id ?? "roblox-user"),
+      id: String(info.sub ?? info.id ?? "roblox-user"),
       username,
-      accountType: state.account,
-      groupId: state.account === "group" ? state.groupId : undefined,
       universeId: "",
       universeName: "",
       plan: "Free",
@@ -96,7 +92,6 @@ export async function GET(request: NextRequest) {
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       expiresAt: Date.now() + (tokens.expires_in ?? 3600) * 1000,
-      accountType: state.account,
       scope: tokens.scope,
     });
   } catch {
