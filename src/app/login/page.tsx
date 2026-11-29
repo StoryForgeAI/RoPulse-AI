@@ -43,8 +43,11 @@ const permissions = [
 
 export default function LoginPage() {
   const [account, setAccount] = useState<"personal" | "group">("personal");
+  const [groupId, setGroupId] = useState("");
   const label = account === "group" ? "Roblox Group" : "Personal Roblox Account";
-  const mockHref = `/api/auth/roblox/login?account=${account}`;
+  const cleanGroupId = groupId.replace(/\D/g, "").slice(0, 20);
+  const canContinue = account === "personal" || Boolean(cleanGroupId);
+  const mockHref = `/api/auth/roblox/login?account=${account}${account === "group" && cleanGroupId ? `&groupId=${cleanGroupId}` : ""}`;
 
   return (
     <main className="login-main">
@@ -125,10 +128,32 @@ export default function LoginPage() {
               <span className="summary-tag">Read-only</span>
             </div>
 
+            {account === "group" && (
+              <label className="group-id-field">
+                <span>Roblox Group ID</span>
+                <input
+                  inputMode="numeric"
+                  value={groupId}
+                  onChange={(event) => setGroupId(event.target.value)}
+                  placeholder="Numeric Roblox Group ID"
+                  aria-label="Roblox Group ID"
+                />
+                <small>Required to load experiences owned by this group. We only read data.</small>
+              </label>
+            )}
+
             <a
-              className="btn btn-primary btn-lg login-continue"
+              className={`btn btn-primary btn-lg login-continue${canContinue ? "" : " is-disabled"}`}
               href={mockHref}
-              onClick={() => showToast("Local OAuth simulation starting. No data leaves your browser.")}
+              aria-disabled={!canContinue}
+              onClick={(event) => {
+                if (!canContinue) {
+                  event.preventDefault();
+                  showToast("Enter a numeric Roblox Group ID first.");
+                  return;
+                }
+                showToast("Local OAuth simulation starting. No data leaves your browser.");
+              }}
             >
               <svg className="btn-icon" viewBox="0 0 20 20" aria-hidden="true">
                 <path d="M10 2.4 17.3 6.6v6.8L10 17.6 2.7 13.4V6.6L10 2.4Zm0 2.9L5.1 8.1v3.8L10 14.7l4.9-2.8V8.1L10 5.3Z" />

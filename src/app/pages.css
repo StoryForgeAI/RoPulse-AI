@@ -275,7 +275,16 @@
   background: rgba(52,211,153,.08); color: var(--emerald);
   font: 600 9.5px/1 var(--font-mono), monospace;
 }
+.group-id-field { display: flex; flex-direction: column; gap: 7px; margin: -4px 0 18px; }
+.group-id-field > span { color: var(--muted); font-size: 12px; font-weight: 700; }
+.group-id-field input {
+  width: 100%; min-height: 42px; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: #0D0F17; color: var(--text); font-size: 12.5px; outline: none;
+}
+.group-id-field input:focus { border-color: rgba(63,216,232,.5); }
+.group-id-field small { color: var(--dim); font-size: 10.5px; line-height: 1.5; }
 .login-continue { width: 100%; }
+.login-continue.is-disabled { opacity: .45; cursor: not-allowed; }
 .login-fineprint { margin-top: 12px; text-align: center; color: var(--dim); font-size: 11px; }
 .permission-list { display: flex; flex-direction: column; gap: 17px; }
 .permission-list li { display: flex; gap: 12px; }

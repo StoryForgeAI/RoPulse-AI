@@ -3,7 +3,7 @@ import { signPayload } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-type OAuthState = { account: "personal" | "group"; issuedAt: number; nonce: string };
+type OAuthState = { account: "personal" | "group"; groupId?: string; issuedAt: number; nonce: string };
 
 const DEFAULT_SCOPES = "user.userinfo universe.analytics universe.events universe.monetization universe.ads";
 
@@ -11,6 +11,7 @@ const DEFAULT_SCOPES = "user.userinfo universe.analytics universe.events univers
 export async function GET(request: NextRequest) {
   const incoming = new URL(request.url);
   const account: "personal" | "group" = incoming.searchParams.get("account") === "group" ? "group" : "personal";
+  const groupId = incoming.searchParams.get("groupId")?.replace(/\D/g, "").slice(0, 20) || undefined;
 
   const clientId = process.env.ROBLOX_CLIENT_ID;
   const redirectUri = process.env.ROBLOX_REDIRECT_URI;
@@ -21,11 +22,13 @@ export async function GET(request: NextRequest) {
     mock.searchParams.set("state", "demo");
     mock.searchParams.set("mock", "1");
     mock.searchParams.set("account", account);
+    if (groupId) mock.searchParams.set("groupId", groupId);
     return NextResponse.redirect(mock);
   }
 
   const state = signPayload({
     account,
+    groupId,
     issuedAt: Date.now(),
     nonce: globalThis.crypto.randomUUID(),
   } satisfies OAuthState);

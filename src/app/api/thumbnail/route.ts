@@ -1,9 +1,11 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { contextToPrompt, loadGameContext } from "@/lib/roblox";
+import { PLAN_TRACKING_DAYS, readOAuth, readSession } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-type ImageBody = { idea?: string };
+type ImageBody = { idea?: string; universeId?: string };
 
 type Concept = { title: string; direction: string; prompt: string };
 
@@ -29,7 +31,7 @@ function demoConcepts(idea: string): Concept[] {
 }
 
 /** Generates high-CTR thumbnail / icon concepts. Live images require OPENAI_API_KEY. */
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   let body: ImageBody;
   try {
     body = (await request.json()) as ImageBody;
@@ -40,6 +42,18 @@ export async function POST(request: Request) {
   const idea = typeof body.idea === "string" ? body.idea.trim() : "";
   if (!idea) return NextResponse.json({ error: "Describe the thumbnail or icon concept first." }, { status: 400 });
 
+  const session = readSession(request);
+  const universeId = (body.universeId || "").replace(/\D/g, "").slice(0, 20);
+  const gameContext = universeId
+    ? await loadGameContext({
+        universeId,
+        token: readOAuth(request)?.accessToken,
+        accountType: session?.accountType === "group" ? "group" : "personal",
+        days: session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 7,
+      })
+    : null;
+  const gameFacts = gameContext ? `\n\nRead-only game context:\n${contextToPrompt(gameContext)}` : "";
+
   if (!process.env.OPENAI_API_KEY) {
     return NextResponse.json({
       images: [],
@@ -49,7 +63,7 @@ export async function POST(request: Request) {
     });
   }
 
-  const prompt = `Create a Roblox game thumbnail / app icon concept for: ${idea}. Requirements: high-CTR composition, one clear focal point, clean dark tech palette with blue-to-cyan accents, strong contrast at small sizes, no text, no logos, no bots or ToS-risky content, polished game-art quality, square composition.`;
+  const prompt = `Create a Roblox game thumbnail / app icon concept for: ${idea}. Requirements: high-CTR composition, one clear focal point, clean dark tech palette with blue-to-cyan accents, strong contrast at small sizes, no text, no logos, no bots or ToS-risky content, polished game-art quality, square composition. Base any game-specific decisions only on this context; if a metric is unavailable, do not imply it.${gameFacts}`;
 
   try {
     const response = await fetch("https://api.openai.com/v1/images/generations", {

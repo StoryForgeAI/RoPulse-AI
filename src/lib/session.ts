@@ -1,9 +1,10 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
-/** Lightweight, dependency-free signed session stored in an HttpOnly cookie. */
+/** Signed session + encrypted server-side OAuth token, both in HttpOnly cookies. */
 export const SESSION_COOKIE = "ropulse_session";
+export const OAUTH_COOKIE = "ropulse_oauth";
 const SESSION_MAX_AGE = 60 * 60 * 24 * 7;
 
 export type Plan = "Free" | "Starter" | "Pro" | "Studio";
@@ -21,6 +22,14 @@ export type SessionUser = {
   issuedAt: number;
 };
 
+export type OAuthTokens = {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+  accountType: AccountType;
+  scope?: string;
+};
+
 export const PLAN_TRACKING_DAYS: Record<Plan, number> = {
   Free: 7,
   Starter: 14,
@@ -33,13 +42,14 @@ function sessionSecret(): string {
   return process.env.SESSION_SECRET || "ropulse-local-demo-secret-change-before-production";
 }
 
+/** No connected experience is assumed. Games must be synced from Roblox. */
 export function demoUser(): SessionUser {
   return {
-    id: "demo-user",
-    username: "Robloxian_Dev",
+    id: "",
+    username: "Guest developer",
     accountType: "personal",
-    universeId: "123456789",
-    universeName: "Adventure Arena",
+    universeId: "",
+    universeName: "",
     plan: "Pro",
     demo: true,
     issuedAt: Date.now(),
@@ -83,8 +93,42 @@ export function verifySessionToken(token?: string | null): SessionUser | null {
   return user;
 }
 
+function encryptionKey(): Buffer {
+  return createHash("sha256").update(sessionSecret()).digest();
+}
+
+/** AES-GCM keeps the Roblox token out of JavaScript and out of the client-readable session. */
+export function encryptOAuth(value: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString("base64url");
+}
+
+export function decryptOAuth(value?: string | null): string | null {
+  if (!value) return null;
+  try {
+    const raw = Buffer.from(value, "base64url");
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const encrypted = raw.subarray(28);
+    const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 export function readSession(request: NextRequest): SessionUser | null {
   return verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value);
+}
+
+export function readOAuth(request: NextRequest): OAuthTokens | null {
+  const plain = decryptOAuth(request.cookies.get(OAUTH_COOKIE)?.value);
+  if (!plain) return null;
+  return verifyPayload<OAuthTokens>(plain);
 }
 
 function cookieOptions() {
@@ -103,8 +147,14 @@ export function setSessionCookie(response: NextResponse, user: SessionUser): Nex
   return response;
 }
 
+export function setOAuthCookie(response: NextResponse, tokens: OAuthTokens): NextResponse {
+  response.cookies.set(OAUTH_COOKIE, encryptOAuth(signPayload(tokens)), cookieOptions());
+  return response;
+}
+
 export function clearSessionCookie(response: NextResponse): NextResponse {
   response.cookies.set(SESSION_COOKIE, "", { ...cookieOptions(), maxAge: 0 });
+  response.cookies.set(OAUTH_COOKIE, "", { ...cookieOptions(), maxAge: 0 });
   return response;
 }
 
