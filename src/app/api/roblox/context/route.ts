@@ -17,7 +17,8 @@ export async function GET(request: NextRequest) {
   }
 
   const days = session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 7;
-  const context = await loadGameContext({ universeId, token, days });
+  const force = url.searchParams.get("refresh") === "1";
+  const context = await loadGameContext({ universeId, token, days, force });
   const response = NextResponse.json(context, { status: 200 });
   if (refreshed) setOAuthCookie(response, refreshed);
   return response;

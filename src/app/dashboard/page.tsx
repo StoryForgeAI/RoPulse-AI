@@ -9,10 +9,10 @@ export const metadata = {
   description: "Read-only Roblox analytics, AI diagnosis, tracking and thumbnail concepts.",
 };
 
-type Tab = "chat" | "analytics" | "tracking" | "thumbnail";
+type Tab = "dashboard" | "chat" | "analytics" | "tracking" | "thumbnail";
 
 function parseTab(value?: string): Tab {
-  return value === "analytics" || value === "tracking" || value === "thumbnail" ? value : "chat";
+  return value === "dashboard" || value === "chat" || value === "analytics" || value === "tracking" || value === "thumbnail" ? value : "dashboard";
 }
 
 export default async function DashboardPage({

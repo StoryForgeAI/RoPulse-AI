@@ -6,7 +6,12 @@
  * instead of silently showing an empty state or inventing data.
  */
 import { createHash } from "node:crypto";
-import { recordDailySnapshot, readTrackingSnapshots } from "@/lib/tracking";
+import {
+  readTrackingEvents,
+  readTrackingSnapshots,
+  recordDailySnapshot,
+  type TrackingEvent,
+} from "@/lib/tracking";
 
 export type DataStatus = "ok" | "partial" | "unavailable" | "error";
 
@@ -55,6 +60,7 @@ export type GameContext = {
   thumbnails: DataBlock;
   thumbnailImpressions: DataBlock;
   tracking: DataBlock;
+  trackingEvents: TrackingEvent[];
   trackingDays: number;
   fetchedAt: string;
 };
@@ -912,12 +918,13 @@ export async function loadGameContext(args: {
   universeId: string;
   token?: string;
   days: number;
+  force?: boolean;
 }): Promise<GameContext> {
   const universeId = cleanUniverseId(args.universeId);
   const days = Math.max(1, Math.min(30, Math.round(args.days) || 7));
   const key = cacheKey(universeId, days, args.token);
   const cached = contextCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.context;
+  if (!args.force && cached && cached.expiresAt > Date.now()) return cached.context;
 
   const context: GameContext = {
     universeId,
@@ -930,6 +937,7 @@ export async function loadGameContext(args: {
     thumbnails: unavailable("Connect Roblox to read thumbnail images."),
     thumbnailImpressions: unavailable("Connect Roblox with universe.analytics:read to read thumbnail impressions."),
     tracking: unavailable("Select an authorized Roblox experience to start daily tracking."),
+    trackingEvents: [],
     trackingDays: days,
     fetchedAt: new Date().toISOString(),
   };
@@ -1066,6 +1074,7 @@ export async function loadGameContext(args: {
     metricResults: allMetricResults,
     publicDetails: details,
   });
+  context.trackingEvents = await readTrackingEvents(universeId, 12);
 
   contextCache.set(key, { expiresAt: Date.now() + CONTEXT_CACHE_MS, context });
   return context;
@@ -1107,6 +1116,11 @@ export function contextToPrompt(context: GameContext): string {
     return `${status}${reason}.${payload ? ` ${payload}` : ""}${series}${source}${diagnostics}.`;
   }
 
+  const events = (context.trackingEvents ?? [])
+    .slice(0, 8)
+    .map((event) => `${event.type}: ${event.label}`)
+    .join("; ");
+
   return [
     `Selected experience: ${context.name || "unnamed"} (universeId ${context.universeId}).`,
     `Connection: ${context.connected ? "read-only Roblox OAuth token present" : "not connected — no token available"}.`,
@@ -1118,5 +1132,6 @@ export function contextToPrompt(context: GameContext): string {
     block("Thumbnail images", context.thumbnails),
     block("Thumbnail impressions", context.thumbnailImpressions),
     block("Daily tracking / Before vs. After", context.tracking),
-  ].join("\n");
+    events ? `Recent local product events (not Roblox data): ${events}.` : "",
+  ].filter(Boolean).join("\n");
 }

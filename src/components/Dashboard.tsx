@@ -1,18 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
+import { InlineChart, type ChartSpec } from "@/components/InlineChart";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { showToast } from "@/components/ToastHost";
 import type { DataBlock, GameContext } from "@/lib/roblox";
 import { NON_AFFILIATION } from "@/lib/site";
 import { PLAN_TRACKING_DAYS, type SessionUser } from "@/lib/session";
+import type { TrackingEvent, TrackingEventInput, TrackingSnapshot } from "@/lib/tracking";
 
-type Tab = "chat" | "analytics" | "tracking" | "thumbnail";
+type Tab = "dashboard" | "chat" | "analytics" | "tracking" | "thumbnail";
 type Props = { user: SessionUser; initialTab: Tab; auth?: string; reason?: string };
 type Game = { universeId: string; name: string; ownerType?: string; thumbnailUrl?: string };
 type GamesState = "loading" | "ready" | "not_connected" | "empty" | "error";
-type ContextBlock = DataBlock;
 type ChatMessage = {
   id: number;
   role: "user" | "assistant";
@@ -25,16 +26,12 @@ type ChatMessage = {
 };
 type Concept = { title: string; direction: string; prompt: string };
 
-const GREETINGS = [
-  "Hello",
-  "What's up",
-  "How is it going",
-  "Hey there",
-  "Good to see you",
-  "Ready to ship",
-];
-
 const TABS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
+  {
+    id: "dashboard",
+    label: "Dashboard",
+    icon: <path d="M4 11 12 4l8 7v9h-6v-6h-4v6H4v-9Z" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />,
+  },
   {
     id: "chat",
     label: "Chat",
@@ -59,61 +56,83 @@ const TABS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
 
 const SAMPLE_PROMPT = "Analyse my current game's analytics, and tell me why my game isnt getting any home recomandidations";
 
-const METRIC_FIELDS: Array<{ label: string; keys: string[]; source: keyof GameContext; why: string }> = [
-  {
-    label: "Early retention / drop-off",
-    keys: ["forwardD1Retention", "forwardD7Retention"],
-    source: "analytics",
-    why: "Day 1–7 drop-off determines whether discovery impressions can compound.",
-  },
-  {
-    label: "Session length / playtime",
-    keys: ["averagePlayTimeMinutesPerDAU", "averageSessionLengthMinutes"],
-    source: "analytics",
-    why: "Shows whether players who stay actually reach the core loop.",
-  },
-  {
-    label: "Home / Discovery impressions & CTR",
-    keys: ["uniqueUsersWithImpressions", "impressionCVR", "clickCVR"],
-    source: "analytics",
-    why: "Explains whether Roblox is showing the experience and if players click.",
-  },
-  {
-    label: "Thumbnail impressions & CTR",
-    keys: ["thumbnailImpressions", "thumbnailQualifiedPTR"],
-    source: "thumbnailImpressions",
-    why: "Connects artwork performance to discovery click-through; separate from public image URLs.",
-  },
-  {
-    label: "Monetization / ARPU / payouts",
-    keys: ["dailyRevenue", "averageRevenuePerUser", "payingUsers"],
-    source: "monetization",
-    why: "Measures whether retained players support the experience economically.",
-  },
-  {
-    label: "Ad campaign efficiency",
-    keys: ["activeCampaigns", "servingCampaigns", "adPublisherImpressions"],
-    source: "campaigns",
-    why: "Shows campaign status and real ad publisher impressions without claiming unavailable spend data.",
-  },
+type KpiField = {
+  label: string;
+  keys: string[];
+  sources: Array<keyof GameContext>;
+  format?: "integer" | "decimal" | "percent" | "minutes";
+};
+
+const KPI_FIELDS: KpiField[] = [
+  { label: "Daily active users", keys: ["dailyActiveUsers"], sources: ["analytics"], format: "integer" },
+  { label: "Visits", keys: ["visits", "publicVisits"], sources: ["analytics", "metadata"], format: "integer" },
+  { label: "Playing now", keys: ["currentlyPlaying"], sources: ["metadata"], format: "integer" },
+  { label: "D1 retention", keys: ["forwardD1Retention"], sources: ["analytics"], format: "percent" },
+  { label: "D7 retention", keys: ["forwardD7Retention"], sources: ["analytics"], format: "percent" },
+  { label: "Avg session", keys: ["averageSessionLengthMinutes", "averagePlayTimeMinutesPerDAU"], sources: ["analytics"], format: "minutes" },
+  { label: "Revenue / day", keys: ["dailyRevenue"], sources: ["monetization"], format: "decimal" },
+  { label: "ARPU", keys: ["averageRevenuePerUser"], sources: ["monetization"], format: "decimal" },
+  { label: "Discovery CTR", keys: ["clickCVR", "impressionCVR"], sources: ["analytics"], format: "percent" },
+  { label: "Thumb CTR", keys: ["thumbnailQualifiedPTR"], sources: ["thumbnailImpressions"], format: "percent" },
+  { label: "Ad impressions", keys: ["adPublisherImpressions"], sources: ["campaigns"], format: "integer" },
 ];
 
-function findMetric(block: ContextBlock | undefined, keys: string[]): string | number | boolean | undefined {
-  if (!block?.available) return undefined;
-  for (const key of keys) {
-    const exact = Object.entries(block.metrics).find(([name]) => name.toLowerCase() === key.toLowerCase());
-    if (exact) return exact[1];
+const CHART_FIELDS: Array<{ key: string; title: string; type: ChartSpec["type"]; source: keyof GameContext }> = [
+  { key: "dailyActiveUsers", title: "Daily active users", type: "retention", source: "analytics" },
+  { key: "forwardD1Retention", title: "Day 1 retention", type: "retention", source: "analytics" },
+  { key: "clickCVR", title: "Discovery click-through", type: "ctr", source: "analytics" },
+  { key: "thumbnailImpressions", title: "Thumbnail impressions", type: "retention", source: "thumbnailImpressions" },
+];
+
+type MetricPick = { value: string | number | boolean; source: string };
+
+function pickMetric(context: GameContext | null, field: KpiField): MetricPick | null {
+  if (!context) return null;
+  for (const source of field.sources) {
+    const block = context[source] as DataBlock | undefined;
+    if (!block) continue;
+    for (const key of field.keys) {
+      const match = Object.entries(block.metrics).find(([name]) => name.toLowerCase() === key.toLowerCase());
+      if (match) return { value: match[1], source: block.source || source };
+    }
   }
-  return undefined;
+  return null;
 }
 
-function verdictFor(block: ContextBlock | undefined, value: string | number | boolean | undefined) {
-  if (!block?.available || value === undefined) {
-    return { label: "Unavailable", tone: "critical", score: "—" };
+function formatMetric(value: string | number | boolean, format: KpiField["format"]): string {
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "string") return value.length > 28 ? `${value.slice(0, 25)}…` : value;
+  if (format === "percent") return `${Number(value.toFixed(2))}%`;
+  if (format === "minutes") return `${Number(value.toFixed(1))}m`;
+  if (format === "decimal") {
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
   }
-  if (block.status === "partial") return { label: "Partial", tone: "warn", score: "—" };
-  return { label: "Live", tone: "good", score: "Roblox" };
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value);
 }
+
+function buildAnalyticsCharts(context: GameContext | null): ChartSpec[] {
+  if (!context) return [];
+  const charts: ChartSpec[] = [];
+  for (const field of CHART_FIELDS) {
+    const block = context[field.source] as DataBlock | undefined;
+    const series = block?.seriesByMetric?.[field.key] ?? (block?.metrics[field.key] !== undefined ? block.series : []);
+    if (series.length < 2) continue;
+    charts.push({
+      type: field.type,
+      title: field.title,
+      points: series.slice(-30).map((point) => ({ label: point.label.slice(5), value: point.value })),
+    });
+    if (charts.length >= 3) break;
+  }
+  return charts;
+}
+
+type TrackingLiveState = {
+  snapshots: TrackingSnapshot[];
+  events: TrackingEvent[];
+  persisted: boolean;
+  warning?: string;
+};
 
 function starterPrompts(game: Game | undefined, days: number): string[] {
   const name = game?.name || "this experience";
@@ -136,7 +155,6 @@ function parseSse(part: string): { event: string; data: string } | null {
 
 export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [tab, setTab] = useState<Tab>(initialTab);
-  const [greeting, setGreeting] = useState("Hello");
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const messageId = useRef(Date.now());
@@ -147,6 +165,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [selectedId, setSelectedId] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [gameContext, setGameContext] = useState<GameContext | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -162,11 +181,83 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [thumbNote, setThumbNote] = useState("");
   const [generating, setGenerating] = useState(false);
 
+  const [trackingLive, setTrackingLive] = useState<TrackingLiveState | null>(null);
+  const clientId = useRef("");
+  const pendingTracking = useRef<TrackingEventInput[]>([]);
+  const flushingTracking = useRef(false);
+  const previousTab = useRef<Tab>(initialTab);
+  const previousGame = useRef("");
+
   useEffect(() => {
-    setGreeting(GREETINGS[Math.floor(Math.random() * GREETINGS.length)]);
     document.body.classList.add("is-workspace");
-    return () => document.body.classList.remove("is-workspace");
+    clientId.current = globalThis.crypto?.randomUUID?.() || `client-${Date.now()}`;
+    return () => {
+      document.body.classList.remove("is-workspace");
+      document.body.classList.remove("is-chat-view");
+    };
   }, []);
+
+  useEffect(() => {
+    document.body.classList.toggle("is-chat-view", tab === "chat");
+    return () => document.body.classList.remove("is-chat-view");
+  }, [tab]);
+
+  const flushTrackingEvents = useCallback(async () => {
+    if (flushingTracking.current || !pendingTracking.current.length) return;
+    flushingTracking.current = true;
+    const batch = pendingTracking.current.splice(0);
+    try {
+      const response = await fetch("/api/tracking", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clientId: clientId.current, events: batch }),
+        keepalive: true,
+      });
+      if (!response.ok) throw new Error("Tracking request failed.");
+    } catch {
+      pendingTracking.current = [...batch, ...pendingTracking.current].slice(0, 100);
+    } finally {
+      flushingTracking.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const flush = () => void flushTrackingEvents();
+    const timer = setInterval(flush, 10_000);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, [flushTrackingEvents]);
+
+  const sendTrackingEvent = useCallback((type: string, label: string, detail?: string, value?: number) => {
+    const event: TrackingEventInput = {
+      id: `${clientId.current || "client"}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      universeId: selectedId,
+      clientId: clientId.current || "client",
+      type,
+      label,
+      detail,
+      value,
+      source: "workspace",
+      status: "info",
+    };
+    pendingTracking.current.push(event);
+    void flushTrackingEvents();
+  }, [flushTrackingEvents, selectedId]);
+
+  useEffect(() => {
+    if (previousTab.current === tab) return;
+    previousTab.current = tab;
+    sendTrackingEvent("tab_view", `${tab} tab opened`);
+  }, [tab, sendTrackingEvent]);
+
+  useEffect(() => {
+    if (previousGame.current === selectedId) return;
+    previousGame.current = selectedId;
+    if (selectedId) sendTrackingEvent("game_select", "Experience selected", selectedId);
+  }, [selectedId, sendTrackingEvent]);
 
   const loadGames = useCallback(async (signal?: AbortSignal) => {
     setGamesState("loading");
@@ -205,25 +296,67 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
 
   async function refreshGames() {
     setSyncing(true);
+    sendTrackingEvent("games_sync", "Games refreshed");
     const data = await loadGames();
     setSyncing(false);
     if (data?.message) showToast(data.message);
   }
 
-  useEffect(() => {
+  const refreshContext = useCallback(async (force = false, signal?: AbortSignal) => {
     if (!selectedId) {
       setGameContext(null);
       return;
     }
-    const controller = new AbortController();
-    void fetch(`/api/roblox/context?universeId=${selectedId}`, { signal: controller.signal })
-      .then((response) => response.json())
-      .then((data: GameContext) => setGameContext(data))
-      .catch((error: Error) => {
-        if (error.name !== "AbortError") setGameContext(null);
-      });
-    return () => controller.abort();
+    setContextLoading(true);
+    try {
+      const params = new URLSearchParams({ universeId: selectedId, t: String(Date.now()) });
+      if (force) params.set("refresh", "1");
+      const response = await fetch(`/api/roblox/context?${params.toString()}`, { signal, cache: "no-store" });
+      if (!response.ok) throw new Error("Context request failed.");
+      setGameContext((await response.json()) as GameContext);
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") setGameContext(null);
+    } finally {
+      setContextLoading(false);
+    }
   }, [selectedId]);
+
+  const loadTrackingStatus = useCallback(async (signal?: AbortSignal) => {
+    if (!selectedId) {
+      setTrackingLive(null);
+      return;
+    }
+    try {
+      const response = await fetch(`/api/tracking?universeId=${selectedId}`, { signal, cache: "no-store" });
+      if (!response.ok) throw new Error("Tracking request failed.");
+      setTrackingLive((await response.json()) as TrackingLiveState);
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") setTrackingLive(null);
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshContext(false, controller.signal);
+    void loadTrackingStatus(controller.signal);
+    return () => controller.abort();
+  }, [refreshContext, loadTrackingStatus]);
+
+  useEffect(() => {
+    if (!selectedId || (tab !== "analytics" && tab !== "tracking")) return;
+    const timer = setInterval(() => {
+      void refreshContext();
+      void loadTrackingStatus();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [selectedId, tab, refreshContext, loadTrackingStatus]);
+
+  useEffect(() => {
+    if (!selectedId || typeof EventSource === "undefined") return;
+    const source = new EventSource(`/api/tracking/stream?universeId=${selectedId}`);
+    source.addEventListener("update", () => { void loadTrackingStatus(); });
+    return () => source.close();
+  }, [selectedId, loadTrackingStatus]);
 
   const selectedGame = games.find((game) => game.universeId === selectedId);
   const trackingDays = PLAN_TRACKING_DAYS[user.plan];
@@ -307,6 +440,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
       }
       if (mode === "fix-prompt") showToast("Fix prompt ready — copy it into Claude or Ropilot.");
     } catch (error) {
+      sendTrackingEvent("chat_error", "Chat request failed", (error as Error).message);
       if (assistantId !== undefined) {
         update({ error: (error as Error).message, streaming: false, generating: false });
       }
@@ -317,6 +451,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   function send() {
     const message = input.trim();
     if (!message || actionStep) return;
+    sendTrackingEvent("chat_send", "Chat prompt sent", selectedGame?.name);
     const userId = messageId.current + 1;
     const assistantId = messageId.current + 2;
     messageId.current = assistantId;
@@ -331,6 +466,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
 
   function generateFix(message: ChatMessage) {
     if (message.generating || actionStep) return;
+    sendTrackingEvent("fix_prompt", "Fix prompt requested", selectedGame?.name);
     const previous = [...messages].reverse().find((item) => item.role === "user");
     setMessages((current) => current.map((item) => (item.id === message.id ? { ...item, generating: true, fixPrompt: "" } : item)));
     void runChat(previous?.text || SAMPLE_PROMPT, "fix-prompt", message.id);
@@ -339,6 +475,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   async function generateThumbnail() {
     const text = idea.trim();
     if (!text || generating) return;
+    sendTrackingEvent("thumbnail_generate", "Thumbnail concepts requested", selectedGame?.name);
     setGenerating(true);
     setImages([]);
     setConcepts([]);
@@ -356,11 +493,25 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
       setThumbNote(data.note ?? "");
       showToast(data.images?.length ? "Concept image ready." : "Beta concept directions ready.");
     } catch (error) {
+      sendTrackingEvent("thumbnail_error", "Thumbnail request failed", (error as Error).message);
       setThumbNote(`Error: ${(error as Error).message}`);
     } finally {
       setGenerating(false);
     }
   }
+
+  const analyticsCharts = useMemo(() => buildAnalyticsCharts(gameContext), [gameContext]);
+  const analyticsKpis = useMemo(
+    () => KPI_FIELDS.map((field) => {
+      const picked = pickMetric(gameContext, field);
+      return { field, picked, display: picked ? formatMetric(picked.value, field.format) : "—" };
+    }),
+    [gameContext],
+  );
+  const liveEvents = trackingLive?.events ?? gameContext?.trackingEvents ?? [];
+  const trackingSeries = trackingLive?.snapshots?.length
+    ? trackingLive.snapshots.map((snapshot) => ({ label: `D${snapshot.day}`, value: snapshot.value }))
+    : gameContext?.tracking.series ?? [];
 
   const authLabel =
     auth === "live"
@@ -370,7 +521,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
         : { text: "Not connected — demo workspace, no Roblox data loaded", tone: "warn" };
 
   return (
-    <main className={`ws-shell${collapsed ? " is-collapsed" : ""}${drawerOpen ? " drawer-open" : ""}`}>
+    <main className={`ws-shell${collapsed ? " is-collapsed" : ""}${drawerOpen ? " drawer-open" : ""}${tab === "chat" ? " is-chat" : ""}`}>
       <aside className="ws-sidebar" aria-label="Workspace navigation">
         <div className="ws-sidebar-top">
           <span className="ws-brand">
@@ -456,13 +607,57 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
           <button className="ws-icon-btn ws-menu" type="button" aria-label="Open menu" onClick={() => setDrawerOpen(true)}>☰</button>
           <div>
             <span className="eyebrow"><span className="eyebrow-dot" /> Developer workspace</span>
-            <h1 className="ws-greeting">{greeting}, <span className="text-gradient">{user.username}</span></h1>
+            {tab === "dashboard" ? (
+              <h1 className="ws-topbar-title">Dashboard</h1>
+            ) : (
+              <span className="ws-topbar-section">{TABS.find((item) => item.id === tab)?.label}</span>
+            )}
           </div>
           <div className="ws-topbar-meta">
             <span className="ws-context-pill">{contextLabel}</span>
             <span className={`ws-status ws-status--${authLabel.tone}`}><span /> {authLabel.text}</span>
           </div>
         </header>
+
+        {tab === "dashboard" && (
+          <section className="ws-panel ws-home" aria-label="Dashboard">
+            <div className="ws-panel-head">
+              <div>
+                <h2 className="home-greeting">Good to see you, <span className="text-gradient">{user.username}</span></h2>
+                <p>Live read-only status for your selected Roblox experience.</p>
+              </div>
+              <span className="panel-hint">{user.plan} · Day 1–{trackingDays}</span>
+            </div>
+            <div className="home-grid">
+              <article className="home-card">
+                <span className="home-card-label">Active experience</span>
+                <strong>{selectedGame?.name ?? "No experience selected"}</strong>
+                <small>{selectedGame ? selectedGame.universeId : gamesMessage}</small>
+                <button type="button" className="home-card-action" onClick={() => setTab("chat")}>Open Chat →</button>
+              </article>
+              <article className="home-card">
+                <span className="home-card-label">Analytics</span>
+                <strong>{contextLoading ? "Loading…" : gameContext?.analytics.available ? "Metrics live" : "Awaiting Roblox"}</strong>
+                <small>{gameContext?.analytics.available ? `${Math.max(0, Object.keys(gameContext.analytics.metrics).length - 1)} metric(s) returned` : "Sign in to load read-only metrics"}</small>
+                <button type="button" className="home-card-action" onClick={() => setTab("analytics")}>View Analytics →</button>
+              </article>
+              <article className="home-card">
+                <span className="home-card-label">Tracking</span>
+                <strong>{String(gameContext?.tracking.metrics.before ?? "—")} → {String(gameContext?.tracking.metrics.after ?? "—")}</strong>
+                <small>{gameContext?.tracking.available ? String(gameContext.tracking.metrics.deltaPercent ?? "") || "Baseline recorded" : "Day 1 starts on first view"}</small>
+                <button type="button" className="home-card-action" onClick={() => setTab("tracking")}>View Tracking →</button>
+              </article>
+              <article className="home-card">
+                <span className="home-card-label">Next best action</span>
+                <strong>{gamesState === "ready" ? "Ask a growth question" : "Connect your Roblox account"}</strong>
+                <small>{gamesState === "ready" ? "Answers stay grounded in returned Roblox data." : "One sign-in grants read-only access to approved experiences."}</small>
+                {gamesState === "ready"
+                  ? <button type="button" className="home-card-action" onClick={() => setTab("chat")}>Start diagnosis →</button>
+                  : <a className="home-card-action" href="/login">Sign in with Roblox →</a>}
+              </article>
+            </div>
+          </section>
+        )}
 
         {tab === "chat" && (
           <section className="ws-panel" aria-label="Chat">
@@ -561,68 +756,86 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
         )}
 
         {tab === "analytics" && (
-          <section className="ws-panel" aria-label="Analytics">
-            <div className="ws-panel-head">
+          <section className="ws-panel analytics-panel" aria-label="Analytics">
+            <div className="ws-panel-head compact-head">
               <div>
-                <h2>Curated analytics</h2>
-                <p>{selectedGame ? `Read-only metrics for ${selectedGame.name}.` : "Select an authorized experience to load metrics."}</p>
+                <h2>Live analytics</h2>
+                {selectedGame && <p>{selectedGame.name} · last {gameContext?.trackingDays ?? trackingDays} days</p>}
               </div>
-              <span className="panel-hint">No invented values</span>
+              <span className="panel-hint">{contextLoading ? "Refreshing…" : gameContext?.connected ? "Read-only Roblox" : "Connect to load"}</span>
             </div>
-            <div className="metric-grid">
-              {METRIC_FIELDS.map((field) => {
-                const block = gameContext?.[field.source] as ContextBlock | undefined;
-                const value = findMetric(block, field.keys);
-                const verdict = verdictFor(block, value);
-                const failed = block?.diagnostics.filter((item) => item.status !== "ok") ?? [];
-                return (
-                  <article key={field.label} className="metric-card">
-                    <div className="metric-card-top">
-                      <span className="metric-name">{field.label}</span>
-                      <span className={`verdict verdict--${verdict.tone}`}>{verdict.label}</span>
-                    </div>
-                    <div className="metric-value">{value !== undefined ? String(value) : "—"}</div>
-                    <div className="metric-score"><span className="metric-score-label">Status</span><strong>{verdict.score}</strong></div>
-                    <p className="metric-why">
-                      <span>Why it matters</span>
-                      {block?.available ? field.why : `Unavailable — ${block?.reason ?? "select an authorized experience"}.`}
-                    </p>
-                    {(block?.reason || failed.length > 0) && (
-                      <p className="metric-diagnostic">
-                        <span>Diagnostics</span>
-                        {block?.reason || failed.map((item) => `${item.source}${item.httpStatus ? ` · HTTP ${item.httpStatus}` : ""}: ${item.message}${item.hint ? ` ${item.hint}` : ""}`).join(" · ")}
-                      </p>
-                    )}
-                    {block?.source && <small className="metric-source">{block.source}</small>}
-                  </article>
-                );
-              })}
+
+            {!gameContext?.connected && (
+              <div className="analytics-banner">
+                <span>Private analytics need read-only Roblox OAuth. Public values are shown when Roblox returns them.</span>
+                <a className="btn btn-primary btn-sm" href="/login">Sign in with Roblox</a>
+              </div>
+            )}
+
+            <div className="kpi-grid">
+              {analyticsKpis.map(({ field, picked, display }) => (
+                <article key={field.label} className={`kpi-card${picked ? " is-live" : ""}`}>
+                  <span className="kpi-label">{field.label}</span>
+                  <strong className="kpi-value">{display}</strong>
+                  <small>{picked ? picked.source.split("/")[0] : "Not returned"}</small>
+                </article>
+              ))}
             </div>
+
+            {analyticsCharts.length > 0 ? (
+              <div className="analytics-charts">
+                {analyticsCharts.map((chart, index) => <InlineChart key={`${chart.title}-${index}`} spec={chart} />)}
+              </div>
+            ) : (
+              <div className="analytics-chart-empty">No daily Roblox series returned yet — KPI cards show only values Roblox provided.</div>
+            )}
+
+            <details className="analytics-sources">
+              <summary>Sources &amp; diagnostics</summary>
+              <div className="analytics-source-list">
+                {(["metadata", "analytics", "monetization", "campaigns", "thumbnails", "thumbnailImpressions"] as const).map((source) => {
+                  const block = gameContext?.[source] as DataBlock | undefined;
+                  if (!block) return null;
+                  return (
+                    <span key={source} className={`source-pill source-pill--${block.status}`}>
+                      <b>{source}</b> {block.status}
+                      {block.httpStatus ? ` · HTTP ${block.httpStatus}` : ""}
+                      {block.reason ? ` · ${block.reason}` : ""}
+                    </span>
+                  );
+                })}
+              </div>
+            </details>
           </section>
         )}
 
         {tab === "tracking" && (
           <section className="ws-panel" aria-label="Tracking">
-            <div className="ws-panel-head">
+            <div className="ws-panel-head compact-head">
               <div>
                 <h2>Up to 30-day daily tracking</h2>
-                <p>Daily read-only check-ins and Before vs. After deltas for {selectedGame ? selectedGame.name : "the selected experience"}.</p>
+                {selectedGame && <p>{selectedGame.name} · Day 1 baseline → latest snapshot</p>}
               </div>
               <span className="panel-hint">{user.plan} · Day 1–{trackingDays}</span>
             </div>
 
-            {gameContext?.tracking.available ? (
+            <div className="tracking-live">
+              <span className={`tracking-live-dot${trackingLive ? " is-live" : ""}`} />
+              <strong>{trackingLive ? "Live" : "Connecting"}</strong>
+              <small>{trackingLive ? (trackingLive.persisted ? "Persisted server-side" : trackingLive.warning || "Memory only") : "Opening live update stream…"}</small>
+            </div>
+
+            {gameContext?.tracking.available || trackingLive?.snapshots.length ? (
               <>
                 <div className="tracking-summary">
-                  <article><span>Before · {String(gameContext.tracking.metrics.baselineDate ?? "Day 1")}</span><strong>{String(gameContext.tracking.metrics.before ?? "—")}</strong><small>Day 1 real baseline</small></article>
+                  <article><span>Before · {String(gameContext?.tracking.metrics.baselineDate ?? "Day 1")}</span><strong>{String(gameContext?.tracking.metrics.before ?? trackingLive?.snapshots[0]?.value ?? "—")}</strong><small>Day 1 real baseline</small></article>
                   <article className="tracking-arrow" aria-hidden="true">→</article>
-                  <article><span>After · {String(gameContext.tracking.metrics.latestDate ?? "latest")}</span><strong>{String(gameContext.tracking.metrics.after ?? "—")}</strong><small>Latest real snapshot</small></article>
-                  <article className="tracking-delta"><span>Delta</span><strong>{String(gameContext.tracking.metrics.delta ?? "—")}</strong><small>{String(gameContext.tracking.metrics.deltaPercent ?? "—")} · {String(gameContext.tracking.metrics.metric ?? "returned metric")}</small></article>
+                  <article><span>After · {String(gameContext?.tracking.metrics.latestDate ?? "latest")}</span><strong>{String(gameContext?.tracking.metrics.after ?? trackingLive?.snapshots[trackingLive.snapshots.length - 1]?.value ?? "—")}</strong><small>Latest real snapshot</small></article>
+                  <article className="tracking-delta"><span>Delta</span><strong>{String(gameContext?.tracking.metrics.delta ?? "—")}</strong><small>{String(gameContext?.tracking.metrics.deltaPercent ?? "—")} · {String(gameContext?.tracking.metrics.metric ?? "returned metric")}</small></article>
                 </div>
                 <p className="tracking-note">
-                  {gameContext.tracking.diagnostics.map((item) => item.message).join(" ")} {String(gameContext.tracking.metrics.persistence ?? "")}.
+                  {gameContext?.tracking.diagnostics.map((item) => item.message).join(" ")} {String(gameContext?.tracking.metrics.persistence ?? "")}.
                   Snapshots are read-only Roblox values, never estimates.
-                  {gameContext.tracking.reason ? ` ${gameContext.tracking.reason}` : ""}
                 </p>
               </>
             ) : (
@@ -637,9 +850,26 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               {Array.from({ length: 30 }, (_, index) => index + 1).map((day) => (
                 <div key={day} className={`day-cell${day > trackingDays ? " is-locked" : ""}`} title={day > trackingDays ? "Upgrade to unlock" : `Day ${day}`}>
                   <span>D{day}</span>
-                  <strong>{gameContext?.tracking.series.find((point) => point.label === `D${day}`)?.value ?? "—"}</strong>
+                  <strong>{trackingSeries.find((point) => point.label === `D${day}`)?.value ?? "—"}</strong>
                 </div>
               ))}
+            </div>
+
+            <div className="tracking-events">
+              <h3>Recent activity</h3>
+              {liveEvents.length ? (
+                <ul>
+                  {liveEvents.slice(0, 6).map((event) => (
+                    <li key={event.id}>
+                      <span className={`event-kind event-kind--${event.status}`}>{event.type}</span>
+                      <strong>{event.label}</strong>
+                      <small>{new Date(event.at).toLocaleTimeString()}{event.detail ? ` · ${event.detail}` : ""}</small>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>Interactions and snapshots will appear here as they happen.</p>
+              )}
             </div>
           </section>
         )}
