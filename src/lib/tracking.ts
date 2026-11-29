@@ -5,13 +5,15 @@ import path from "node:path";
 /**
  * Server-side tracking with atomic, queued persistence and a live update bus.
  *
- * Two kinds of data are tracked here:
- * - Roblox snapshots: real read-only values fetched from Roblox, never estimates.
- * - Product events: local UI actions such as tab views, game selection and chat sends.
+ * Three kinds of data are tracked here:
+ * - Roblox daily snapshots: real read-only values, never estimates.
+ * - Interval check-in points: real Roblox values sampled roughly every 10
+ *   minutes by the server tick, with local anomaly classification.
+ * - Product events: local UI actions such as tab views, game selection and
+ *   chat sends. Clients can never submit Roblox metric values.
  *
- * Local/dev deployments write to `.data/tracking-snapshots.json` and
- * `.data/tracking-events.json`. Ephemeral hosts keep both in memory and expose
- * an explicit warning instead of pretending data was persisted.
+ * Local/dev deployments write to `.data/*.json`. Ephemeral hosts keep data in
+ * memory and expose an explicit warning instead of pretending it was saved.
  */
 
 export type TrackingSnapshot = {
@@ -40,17 +42,59 @@ export type TrackingEvent = {
   status: TrackingEventStatus;
 };
 
+export type TrackingConfig = {
+  universeId: string;
+  userId: string;
+  universeName?: string;
+  days: number;
+  intervalMinutes: number;
+  rangeHours: number;
+  createdAt: string;
+  updatedAt: string;
+  lastTickAt?: string;
+  nextTickAt?: string;
+  lastError?: string;
+  tokenStored: boolean;
+};
+
+type StoredTrackingConfig = TrackingConfig & { encryptedTokens?: string };
+
+export type TrackingDirection = "baseline" | "up" | "down" | "flat";
+export type TrackingSignificance = "major" | "none";
+
+export type TrackingPoint = {
+  id: string;
+  universeId: string;
+  slotStart: string;
+  at: string;
+  value: number;
+  previousValue?: number;
+  delta?: number;
+  deltaPercent?: number;
+  direction: TrackingDirection;
+  significance: TrackingSignificance;
+  metricKey: string;
+  metricLabel: string;
+  source: string;
+  metrics: Record<string, string | number | boolean>;
+  context?: string;
+};
+
 export type TrackingUpdate = {
   universeId: string;
-  kind: "event" | "snapshot";
+  kind: "event" | "snapshot" | "point" | "config";
   at: string;
   event?: TrackingEvent;
   snapshot?: TrackingSnapshot;
+  point?: TrackingPoint;
+  config?: TrackingConfig;
 };
 
 type TrackingStore = {
-  version: 2;
+  version: 3;
   games: Record<string, TrackingSnapshot[]>;
+  points: Record<string, TrackingPoint[]>;
+  configs: Record<string, StoredTrackingConfig>;
   events: TrackingEvent[];
 };
 
@@ -58,6 +102,8 @@ type LegacyStore = {
   version?: number;
   games?: Record<string, TrackingSnapshot[]>;
   events?: TrackingEvent[];
+  points?: Record<string, TrackingPoint[]>;
+  configs?: Record<string, StoredTrackingConfig>;
 };
 
 type TrackingGlobal = typeof globalThis & {
@@ -70,18 +116,36 @@ type TrackingGlobal = typeof globalThis & {
 };
 
 const MAX_SNAPSHOTS = 30;
+const MAX_POINTS = 5_000;
 const MAX_EVENTS = 600;
+const MAX_TRACKING_AGE_MS = 30 * 86_400_000;
 
 const globalStore = globalThis as TrackingGlobal;
-const store: TrackingStore = globalStore.__ropulseTrackingStore ?? { version: 2, games: {}, events: [] };
-store.version = 2;
+const store: TrackingStore = globalStore.__ropulseTrackingStore ?? {
+  version: 3,
+  games: {},
+  points: {},
+  configs: {},
+  events: [],
+};
+store.version = 3;
 store.games ||= {};
+store.points ||= {};
+store.configs ||= {};
 store.events ||= [];
 globalStore.__ropulseTrackingStore = store;
 globalStore.__ropulseTrackingListeners ??= new Set();
 
 function snapshotPath(): string {
   return path.join(process.cwd(), ".data", "tracking-snapshots.json");
+}
+
+function pointPath(): string {
+  return path.join(process.cwd(), ".data", "tracking-points.json");
+}
+
+function configPath(): string {
+  return path.join(process.cwd(), ".data", "tracking-config.json");
 }
 
 function eventPath(): string {
@@ -104,6 +168,28 @@ function cleanType(value: unknown): string {
 
 function cleanStatus(value: unknown): TrackingEventStatus {
   return value === "warn" || value === "error" || value === "info" ? value : "ok";
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(number)));
+}
+
+/** Accepts `24h`, `3d`, `7d` or plain hours for API/UI range selectors. */
+export function parseTrackingRangeHours(value: unknown, fallback = 168): number {
+  const text = String(value ?? "").trim();
+  const match = /^(\d+)\s*([hd]?)$/i.exec(text);
+  if (!match) return clampInt(value, 1, 720, fallback);
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  const hours = unit === "d" ? amount * 24 : amount;
+  return clampInt(hours, 1, 720, fallback);
+}
+
+function envThreshold(name: string, fallback: number): number {
+  const number = Number(process.env[name]);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
 }
 
 function dateToDay(date: string, baseline: string): number {
@@ -133,20 +219,102 @@ function normalizeSnapshots(rows: TrackingSnapshot[], maxSnapshots: number): Tra
   return kept.map((row) => ({ ...row, day: dateToDay(row.date, baseline) }));
 }
 
-function normalizeStore(parsed: LegacyStore): TrackingStore {
-  if (parsed.version === 1 || parsed.version === 2) {
-    const games = parsed.games && typeof parsed.games === "object" ? parsed.games : {};
-    const normalizedGames: Record<string, TrackingSnapshot[]> = {};
-    for (const [id, rows] of Object.entries(games)) {
-      normalizedGames[id] = normalizeSnapshots(Array.isArray(rows) ? rows : [], MAX_SNAPSHOTS);
-    }
-    return {
-      version: 2,
-      games: normalizedGames,
-      events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_EVENTS) : [],
-    };
+function normalizePoints(rows: TrackingPoint[]): TrackingPoint[] {
+  const cutoff = Date.now() - MAX_TRACKING_AGE_MS;
+  const byId = new Map<string, TrackingPoint>();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row.slotStart !== "string" || !Number.isFinite(row.value)) continue;
+    const at = typeof row.at === "string" ? row.at : row.slotStart;
+    const timestamp = Date.parse(at);
+    if (!Number.isFinite(timestamp) || timestamp < cutoff) continue;
+    const direction: TrackingDirection = row.direction === "up" || row.direction === "down" || row.direction === "flat"
+      ? row.direction
+      : "baseline";
+    const significance: TrackingSignificance = row.significance === "major" ? "major" : "none";
+    const id = cleanText(row.id, 180) || `point:${row.universeId}:${row.slotStart}`;
+    byId.set(id, {
+      ...row,
+      id,
+      universeId: cleanUniverseId(String(row.universeId ?? "")),
+      at,
+      value: Number(row.value),
+      direction,
+      significance,
+      metrics: row.metrics && typeof row.metrics === "object" ? row.metrics : {},
+    });
   }
-  return { version: 2, games: {}, events: [] };
+  return [...byId.values()]
+    .sort((a, b) => a.slotStart.localeCompare(b.slotStart))
+    .slice(-MAX_POINTS);
+}
+
+function normalizeConfig(raw: unknown, fallbackId = ""): StoredTrackingConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Partial<StoredTrackingConfig>;
+  const universeId = cleanUniverseId(String(item.universeId ?? fallbackId));
+  if (!universeId) return null;
+  const encryptedTokens = typeof item.encryptedTokens === "string" ? item.encryptedTokens.slice(0, 8_000) : undefined;
+  return {
+    universeId,
+    userId: cleanText(item.userId, 80) || "",
+    universeName: cleanText(item.universeName, 120),
+    days: clampInt(item.days, 1, 30, 7),
+    intervalMinutes: [10, 30, 60].includes(Number(item.intervalMinutes)) ? Number(item.intervalMinutes) : 10,
+    rangeHours: clampInt(item.rangeHours, 1, 720, 168),
+    createdAt: cleanText(item.createdAt, 40) || new Date().toISOString(),
+    updatedAt: cleanText(item.updatedAt, 40) || new Date().toISOString(),
+    lastTickAt: cleanText(item.lastTickAt, 40),
+    nextTickAt: cleanText(item.nextTickAt, 40),
+    lastError: cleanText(item.lastError, 240),
+    tokenStored: Boolean(encryptedTokens),
+    encryptedTokens,
+  };
+}
+
+function normalizeStore(parsed: LegacyStore): TrackingStore {
+  const games = parsed.games && typeof parsed.games === "object" ? parsed.games : {};
+  const normalizedGames: Record<string, TrackingSnapshot[]> = {};
+  for (const [id, rows] of Object.entries(games)) {
+    normalizedGames[id] = normalizeSnapshots(Array.isArray(rows) ? rows : [], MAX_SNAPSHOTS);
+  }
+  const configs: Record<string, StoredTrackingConfig> = {};
+  if (parsed.configs && typeof parsed.configs === "object") {
+    for (const [id, raw] of Object.entries(parsed.configs)) {
+      const config = normalizeConfig(raw, id);
+      if (config) configs[config.universeId] = config;
+    }
+  }
+  const points: Record<string, TrackingPoint[]> = {};
+  if (parsed.points && typeof parsed.points === "object") {
+    for (const [id, rows] of Object.entries(parsed.points)) {
+      points[cleanUniverseId(id)] = normalizePoints(Array.isArray(rows) ? rows : []);
+    }
+  }
+  return {
+    version: 3,
+    games: normalizedGames,
+    points,
+    configs,
+    events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_EVENTS) : [],
+  };
+}
+
+function publicConfig(config?: StoredTrackingConfig): TrackingConfig | undefined {
+  if (!config) return undefined;
+  return {
+    universeId: config.universeId,
+    userId: config.userId,
+    universeName: config.universeName,
+    days: config.days,
+    intervalMinutes: config.intervalMinutes,
+    rangeHours: config.rangeHours,
+    createdAt: config.createdAt,
+    updatedAt: config.updatedAt,
+    lastTickAt: config.lastTickAt,
+    nextTickAt: config.nextTickAt,
+    lastError: config.lastError,
+    tokenStored: Boolean(config.encryptedTokens),
+  };
 }
 
 async function readJson<T>(file: string): Promise<T | undefined> {
@@ -163,7 +331,7 @@ async function readJson<T>(file: string): Promise<T | undefined> {
 }
 
 async function writeJson(file: string, value: unknown): Promise<boolean> {
-  const temp = `${file}.${process.pid}.tmp`;
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   const payload = `${JSON.stringify(value, null, 2)}\n`;
   try {
     await fs.mkdir(path.dirname(file), { recursive: true });
@@ -184,14 +352,18 @@ async function ensureLoaded(): Promise<void> {
   if (globalStore.__ropulseTrackingLoaded) return;
   if (!globalStore.__ropulseTrackingLoad) {
     globalStore.__ropulseTrackingLoad = (async () => {
-      const [snapshotData, eventData] = await Promise.all([
+      const [snapshotData, eventData, configData, pointData] = await Promise.all([
         readJson<LegacyStore>(snapshotPath()),
         readJson<TrackingEvent[]>(eventPath()),
+        readJson<Record<string, StoredTrackingConfig>>(configPath()),
+        readJson<{ games?: Record<string, TrackingPoint[]> }>(pointPath()),
       ]);
       if (snapshotData) {
         const normalized = normalizeStore(snapshotData);
         store.games = normalized.games;
         store.events = normalized.events;
+        store.configs = normalized.configs;
+        store.points = normalized.points;
       }
       if (Array.isArray(eventData)) {
         const seen = new Set(store.events.map((event) => event.id));
@@ -201,6 +373,17 @@ async function ensureLoaded(): Promise<void> {
           store.events.push(event);
         }
         store.events = store.events.slice(-MAX_EVENTS);
+      }
+      if (configData && typeof configData === "object") {
+        for (const [id, raw] of Object.entries(configData)) {
+          const config = normalizeConfig(raw, id);
+          if (config) store.configs[config.universeId] = config;
+        }
+      }
+      if (pointData?.games && typeof pointData.games === "object") {
+        for (const [id, rows] of Object.entries(pointData.games)) {
+          store.points[cleanUniverseId(id)] = normalizePoints(Array.isArray(rows) ? rows : []);
+        }
       }
       globalStore.__ropulseTrackingLoaded = true;
     })();
@@ -217,13 +400,17 @@ function enqueue<T>(task: () => Promise<T> | T): Promise<T> {
 }
 
 async function persistAll(): Promise<void> {
-  const snapshotsOk = await writeJson(snapshotPath(), { version: 2, games: store.games });
-  const eventsOk = await writeJson(eventPath(), store.events);
-  if (snapshotsOk && eventsOk) {
+  const results = await Promise.all([
+    writeJson(snapshotPath(), { version: 3, games: store.games }),
+    writeJson(pointPath(), { version: 3, games: store.points }),
+    writeJson(configPath(), store.configs),
+    writeJson(eventPath(), store.events),
+  ]);
+  if (results.every(Boolean)) {
     globalStore.__ropulseTrackingWarning = undefined;
   } else {
     globalStore.__ropulseTrackingWarning =
-      "Tracking data is in memory only because this host cannot write the server-side snapshot files.";
+      "Tracking data is in memory only because this host cannot write the server-side tracking files.";
   }
 }
 
@@ -291,9 +478,8 @@ export async function readTrackingSnapshots(
   return enqueue(async () => {
     await ensureLoaded();
     const id = cleanUniverseId(universeId);
-    const rows = id ? store.games[id] ?? [] : [];
     return {
-      snapshots: normalizeSnapshots(rows, maxSnapshots),
+      snapshots: normalizeSnapshots(store.games[id] ?? [], maxSnapshots),
       persisted: !globalStore.__ropulseTrackingWarning,
       warning: globalStore.__ropulseTrackingWarning,
     };
@@ -386,6 +572,233 @@ function upsertEventPlaceholder(
   };
 }
 
+/** Classifies a check-in delta using real values; thresholds are configurable. */
+export function classifyTrackingDelta(previous: number | undefined, value: number): {
+  direction: TrackingDirection;
+  significance: TrackingSignificance;
+  delta?: number;
+  deltaPercent?: number;
+} {
+  if (previous === undefined || !Number.isFinite(previous)) {
+    return { direction: "baseline", significance: "none" };
+  }
+  const delta = value - previous;
+  const deltaPercent = previous !== 0 ? (delta / Math.abs(previous)) * 100 : undefined;
+  if (Math.abs(delta) < 1) {
+    return { direction: delta < 0 ? "down" : delta > 0 ? "up" : "flat", significance: "none", delta, deltaPercent };
+  }
+  const threshold = delta < 0
+    ? envThreshold("TRACKING_DROP_THRESHOLD_PCT", 5)
+    : envThreshold("TRACKING_SPIKE_THRESHOLD_PCT", 5);
+  const significance: TrackingSignificance = deltaPercent !== undefined && Math.abs(deltaPercent) >= threshold
+    ? "major"
+    : "none";
+  return {
+    direction: delta < 0 ? "down" : "up",
+    significance,
+    delta,
+    deltaPercent: deltaPercent !== undefined && Number.isFinite(deltaPercent)
+      ? Number(deltaPercent.toFixed(2))
+      : undefined,
+  };
+}
+
+/** Records a server-side interval check-in. Duplicate slots are safely replaced. */
+export async function recordTrackingPoint(args: {
+  universeId: string;
+  slotStart: string;
+  at?: string;
+  value: number;
+  metricKey: string;
+  metricLabel: string;
+  source: string;
+  metrics?: Record<string, string | number | boolean>;
+  context?: string;
+}): Promise<TrackingPoint | null> {
+  const id = cleanUniverseId(args.universeId);
+  if (!id || !Number.isFinite(args.value)) return null;
+  const slotStart = cleanText(args.slotStart, 40) || new Date().toISOString();
+  const pointId = `point:${id}:${slotStart}`;
+  const at = cleanText(args.at, 40) || new Date().toISOString();
+  const metrics: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(args.metrics ?? {}).slice(0, 16)) {
+    const cleanKey = cleanText(key, 60);
+    if (cleanKey && (typeof value === "number" || typeof value === "boolean" || typeof value === "string")) {
+      metrics[cleanKey] = typeof value === "string" ? cleanText(value, 240) ?? "" : value;
+    }
+  }
+
+  const result = await commit(() => {
+    const rows = store.points[id] ?? [];
+    const existingIndex = rows.findIndex((row) => row.id === pointId);
+    const previousValue = existingIndex >= 0 ? rows[existingIndex - 1]?.value : rows[rows.length - 1]?.value;
+    const classified = classifyTrackingDelta(previousValue, args.value);
+    const next: TrackingPoint = {
+      id: pointId,
+      universeId: id,
+      slotStart,
+      at,
+      value: args.value,
+      previousValue,
+      delta: classified.delta,
+      deltaPercent: classified.deltaPercent,
+      direction: classified.direction,
+      significance: classified.significance,
+      metricKey: cleanText(args.metricKey, 80) || "metric",
+      metricLabel: cleanText(args.metricLabel) || "Roblox metric",
+      source: cleanText(args.source, 100) || "Roblox",
+      metrics,
+      context: cleanText(args.context, 320),
+    };
+    const updated = [...rows];
+    if (existingIndex >= 0) updated[existingIndex] = next;
+    else updated.push(next);
+    store.points[id] = normalizePoints(updated);
+
+    const status: TrackingEventStatus = classified.significance === "major" && classified.direction === "down"
+      ? "warn"
+      : classified.significance === "major" && classified.direction === "up"
+        ? "ok"
+        : "info";
+    const event = upsertEventUnsafe({
+      id: `check:${id}:${slotStart}`,
+      universeId: id,
+      clientId: "server",
+      type: "interval_check",
+      label: `${next.metricLabel} check-in recorded`,
+      detail: classified.deltaPercent === undefined
+        ? `${next.direction} · baseline`
+        : `${next.direction} ${classified.deltaPercent > 0 ? "+" : ""}${classified.deltaPercent}%`,
+      value: next.value,
+      at,
+      source: "tracking-tick",
+      status,
+    });
+    return { point: next, event };
+  });
+
+  notify({ universeId: id, kind: "point", at, point: result.point, event: result.event });
+  return result.point;
+}
+
+export async function readTrackingPoints(
+  universeId: string,
+  options: { limit?: number; sinceHours?: number } = {},
+): Promise<TrackingPoint[]> {
+  return enqueue(async () => {
+    await ensureLoaded();
+    const id = cleanUniverseId(universeId);
+    if (!id) return [];
+    const hours = clampInt(options.sinceHours, 1, 720, 720);
+    const limit = clampInt(options.limit, 1, MAX_POINTS, 1_000);
+    const cutoff = Date.now() - hours * 3_600_000;
+    return normalizePoints(store.points[id] ?? [])
+      .filter((point) => Date.parse(point.at) >= cutoff)
+      .slice(-limit)
+      .map((point) => ({ ...point }));
+  });
+}
+
+export type TrackingConfigInput = {
+  universeId: string;
+  userId?: string;
+  universeName?: string;
+  days: number;
+  intervalMinutes: number;
+  rangeHours: number;
+  encryptedTokens?: string;
+};
+
+/** Saves per-game tracking preferences. Tokens stay encrypted and server-only. */
+export async function saveTrackingConfig(input: TrackingConfigInput): Promise<TrackingConfig | null> {
+  const id = cleanUniverseId(input.universeId);
+  if (!id) return null;
+  const now = new Date().toISOString();
+  const config = await commit(() => {
+    const existing = store.configs[id];
+    const next: StoredTrackingConfig = {
+      universeId: id,
+      userId: cleanText(input.userId, 80) || existing?.userId || "",
+      universeName: cleanText(input.universeName, 120) || existing?.universeName,
+      days: clampInt(input.days, 1, 30, existing?.days ?? 7),
+      intervalMinutes: [10, 30, 60].includes(Number(input.intervalMinutes))
+        ? Number(input.intervalMinutes)
+        : existing?.intervalMinutes ?? 10,
+      rangeHours: clampInt(input.rangeHours, 1, 720, existing?.rangeHours ?? 168),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      lastTickAt: existing?.lastTickAt,
+      nextTickAt: existing?.nextTickAt,
+      lastError: existing?.lastError,
+      encryptedTokens: typeof input.encryptedTokens === "string" && input.encryptedTokens
+        ? input.encryptedTokens.slice(0, 8_000)
+        : existing?.encryptedTokens,
+      tokenStored: Boolean(input.encryptedTokens) || Boolean(existing?.encryptedTokens),
+    };
+    store.configs[id] = next;
+    return next;
+  });
+  const sanitized = publicConfig(config);
+  if (sanitized) notify({ universeId: id, kind: "config", at: now, config: sanitized });
+  return sanitized ?? null;
+}
+
+export async function readTrackingConfig(universeId: string): Promise<TrackingConfig | undefined> {
+  return enqueue(async () => {
+    await ensureLoaded();
+    return publicConfig(store.configs[cleanUniverseId(universeId)]);
+  });
+}
+
+export async function readAllTrackingConfigs(): Promise<TrackingConfig[]> {
+  return enqueue(async () => {
+    await ensureLoaded();
+    return Object.values(store.configs)
+      .map((config) => publicConfig(config))
+      .filter((config): config is TrackingConfig => Boolean(config));
+  });
+}
+
+/** Server-only; never included in API responses or SSE payloads. */
+export async function readStoredOAuth(universeId: string): Promise<string | undefined> {
+  return enqueue(async () => {
+    await ensureLoaded();
+    return store.configs[cleanUniverseId(universeId)]?.encryptedTokens;
+  });
+}
+
+/** Persists a rotated read-only token after a cron refresh. Server-only input. */
+export async function updateStoredOAuth(universeId: string, encryptedTokens: string): Promise<void> {
+  const id = cleanUniverseId(universeId);
+  if (!id || !encryptedTokens) return;
+  await commit(() => {
+    const existing = store.configs[id];
+    if (!existing) return;
+    existing.encryptedTokens = encryptedTokens.slice(0, 8_000);
+    existing.updatedAt = new Date().toISOString();
+  });
+}
+
+export async function updateTrackingTick(
+  universeId: string,
+  result: { at: string; nextTickAt: string; error?: string },
+): Promise<TrackingConfig | undefined> {
+  const id = cleanUniverseId(universeId);
+  if (!id) return undefined;
+  const config = await commit(() => {
+    const existing = store.configs[id];
+    if (!existing) return existing;
+    existing.lastTickAt = cleanText(result.at, 40) || existing.lastTickAt;
+    existing.nextTickAt = cleanText(result.nextTickAt, 40) || existing.nextTickAt;
+    existing.lastError = result.error ? cleanText(result.error, 240) : undefined;
+    existing.updatedAt = new Date().toISOString();
+    return existing;
+  });
+  const sanitized = publicConfig(config);
+  if (sanitized) notify({ universeId: id, kind: "config", at: result.at, config: sanitized });
+  return sanitized;
+}
+
 export type TrackingEventInput = {
   id?: string;
   universeId?: string;
@@ -440,19 +853,28 @@ export async function readTrackingEvents(universeId: string, limit = 40): Promis
 
 export async function readTrackingStatus(
   universeId: string,
-  maxSnapshots = MAX_SNAPSHOTS,
-  eventLimit = 20,
+  options: { maxSnapshots?: number; eventLimit?: number; sinceHours?: number; pointLimit?: number } = {},
 ): Promise<{
   snapshots: TrackingSnapshot[];
+  points: TrackingPoint[];
+  config?: TrackingConfig;
   events: TrackingEvent[];
   persisted: boolean;
   warning?: string;
-  stats: { snapshots: number; events: number };
+  stats: { snapshots: number; points: number; events: number };
 }> {
   return enqueue(async () => {
     await ensureLoaded();
     const id = cleanUniverseId(universeId);
+    const maxSnapshots = clampInt(options.maxSnapshots, 1, MAX_SNAPSHOTS, MAX_SNAPSHOTS);
+    const eventLimit = clampInt(options.eventLimit, 1, 100, 20);
+    const sinceHours = clampInt(options.sinceHours, 1, 720, 720);
+    const pointLimit = clampInt(options.pointLimit, 1, MAX_POINTS, 1_000);
+    const cutoff = Date.now() - sinceHours * 3_600_000;
     const snapshots = normalizeSnapshots(store.games[id] ?? [], maxSnapshots);
+    const points = normalizePoints(store.points[id] ?? [])
+      .filter((point) => Date.parse(point.at) >= cutoff)
+      .slice(-pointLimit);
     const events = store.events
       .filter((event) => !id || event.universeId === id)
       .sort((a, b) => b.at.localeCompare(a.at))
@@ -460,10 +882,12 @@ export async function readTrackingStatus(
       .map((event) => ({ ...event }));
     return {
       snapshots,
+      points,
+      config: publicConfig(store.configs[id]),
       events,
       persisted: !globalStore.__ropulseTrackingWarning,
       warning: globalStore.__ropulseTrackingWarning,
-      stats: { snapshots: snapshots.length, events: events.length },
+      stats: { snapshots: snapshots.length, points: points.length, events: events.length },
     };
   });
 }

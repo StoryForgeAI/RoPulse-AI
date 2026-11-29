@@ -18,8 +18,8 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 - Real read-only game context fetched server-side from the universes granted during OAuth; no manual Universe ID entry, no placeholder games and no invented metrics
   - Every source returns structured diagnostics (status, HTTP status, Roblox code, reason and next step) so `403`, `404` and missing scopes are explained exactly instead of appearing as empty data
   - **Chat** — full-height layout with a sticky composer, independently scrolling message history, jump-to-latest, selected-game starter prompts, compact working status, real markdown/structured SVG charts, and a one-click “Generate Fix Prompt for Claude / Ropilot”
-  - **Analytics** — compact KPI cards and daily SVG charts from normalized Roblox fields; source diagnostics are collapsed into a short details panel
-  - **Tracking** — a real Day 1 baseline is recorded on game sync or first view, then daily read-only snapshots build a plan-gated Before / After series up to Day 30; local user actions are queued, deduplicated and streamed live into the Tracking tab
+  - **Analytics** — compact KPI cards and daily SVG charts from real Roblox `seriesByMetric`; a 24h / 3 / 7 / 14 / 30-day window selector, concise partial-data explanations (UTC daily buckets, reporting lag, low traffic), and collapsed source diagnostics. Available values stay visible when another series has no points
+  - **Tracking** — select a connected experience, duration (24h / 3 / 7 / 14 / 30 days), 10 / 30 / 60-minute check interval and time range; server-side cron slots mark significant drops red and spikes green, open exact before/after details on click, and generate a tailored Claude / Ropilot fix prompt for bad drops. Daily Day 1 → Day 30 Before / After snapshots and live local activity remain available
   - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation, with the current Roblox image URL shown separately from impression metrics returned by Analytics
 - Complete Privacy Policy and Terms of Service with legal placeholders
 
@@ -37,9 +37,11 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 | `/api/auth/roblox/callback` | Handles `code` / `state`, exchanges tokens when configured, sets session and encrypted OAuth cookies |
 | `/api/auth/logout` | Clears session/OAuth cookies and returns to `/login` |
 | `/api/roblox/universes` | Lists only the experiences granted in Roblox OAuth via `POST /oauth/v1/token/resources`; records the initial public-visit tracking baseline |
-| `/api/roblox/context` | Loads normalized metadata, analytics, monetization, campaigns, thumbnail images, thumbnail impressions and daily tracking with per-source diagnostics; `?refresh=1` bypasses the short server cache |
-| `/api/tracking` | Reads and records deduplicated local product events; Roblox metric snapshots remain server-only |
-| `/api/tracking/stream` | Server-sent events for live snapshot and action updates |
+| `/api/roblox/context` | Loads normalized metadata, analytics, monetization, campaigns, thumbnail images, thumbnail impressions and daily tracking with per-source diagnostics; `?days=1\|3\|7\|14\|30` selects the UTC window and `?refresh=1` bypasses the short server cache |
+| `/api/tracking` | Reads snapshots, interval slots, config and recent local events; records deduplicated local product events only |
+| `/api/tracking/config` | Saves per-experience duration, interval and range plus encrypted server-only OAuth tokens for offline check-ins |
+| `/api/tracking/tick` | Cron-friendly server-side check-in. `GET` or `POST` with `Authorization: Bearer <TRACKING_CRON_SECRET>`; pass `?universeId=…` or `?all=1`. Never accepts client-submitted Roblox values |
+| `/api/tracking/stream` | Server-sent events for live snapshots, interval points, config and action updates |
 | `/api/chat` | Streams status/answer events; server attaches full game context and exact unavailable reasons before calling OpenAI |
 | `/api/thumbnail` | Server-side OpenAI image generation with game context and demo concept fallback |
 | `/privacy` | Privacy Policy |
@@ -65,7 +67,7 @@ Demo flow without credentials:
 
 Without OAuth credentials the dashboard intentionally has **no connected account and no games**. If Roblox returns no granted experiences, the workspace tells you to reconnect and approve experience access in the Roblox authorization screen — it never asks for a Universe ID. The AI states which metrics are unavailable, including the exact HTTP status or missing OAuth scope from server diagnostics, instead of inventing numbers. Chat answers, fix prompts and thumbnail concepts use deterministic fallbacks when OpenAI keys are missing. Add the variables below to enable live providers.
 
-Local daily snapshots are stored in `.data/tracking-snapshots.json` and local product events in `.data/tracking-events.json` (both gitignored). Writes are serialized and atomic where the host allows it; failed writes fall back to memory with an explicit warning. On ephemeral hosts RoPulse AI keeps data in memory and labels persistence as `memory only` in the Tracking panel.
+Local daily snapshots, interval points, tracking config and product events are stored in `.data/tracking-snapshots.json`, `.data/tracking-points.json`, `.data/tracking-config.json` and `.data/tracking-events.json` (all gitignored). Encrypted read-only OAuth tokens live only in the config file and are never returned to the browser. Writes are serialized and atomic where the host allows it; failed writes fall back to memory with an explicit warning. On ephemeral hosts RoPulse AI keeps data in memory and labels persistence as `memory only` in the Tracking panel.
 
 ## Environment variables
 
@@ -80,9 +82,13 @@ See `.env.example`. Never commit real secrets.
 | `OPENAI_API_KEY` | Server-side key for chat and image generation |
 | `OPENAI_CHAT_MODEL` | Chat model, e.g. `gpt-4o-mini` |
 | `OPENAI_IMAGE_MODEL` | Image model, e.g. `gpt-image-1` |
-| `SESSION_SECRET` | Secret used to sign the session and encrypt the server-only Roblox OAuth cookie |
+| `SESSION_SECRET` | Secret used to sign the session and encrypt server-only Roblox OAuth cookies/tokens |
 | `APP_URL` | Public application URL used for redirects |
 | `NEXT_PUBLIC_SITE_URL` | Canonical site URL for metadata |
+| `TRACKING_CRON_SECRET` | Bearer secret required by `/api/tracking/tick`; required for offline check-ins |
+| `CRON_SECRET` | Vercel Cron alternative to `TRACKING_CRON_SECRET` |
+| `TRACKING_DROP_THRESHOLD_PCT` | Percent drop that turns a slot red (default `5`) |
+| `TRACKING_SPIKE_THRESHOLD_PCT` | Percent spike that turns a slot green (default `5`) |
 
 Environment files are loaded from the project root (not from `src/`). In production, add all values in Vercel.
 
@@ -101,7 +107,21 @@ No trailing slash. Both URLs are shown with copy buttons on `/login`.
 2. Import the repository in Vercel as a Next.js project.
 3. Add every variable from `.env.example` in Vercel.
 4. Set `APP_URL` and `NEXT_PUBLIC_SITE_URL` to your Vercel domain.
-5. Register the live Redirect URL above in Roblox Creator Hub.
+5. Set `CRON_SECRET` (or `TRACKING_CRON_SECRET`) to a long random value. The included `vercel.json` calls `/api/tracking/tick` every 10 minutes; you can disable or adjust it if you use another scheduler.
+6. Register the live Redirect URL above in Roblox Creator Hub.
+
+### Scheduling offline tracking
+
+The app does **not** run a background timer inside the browser or server process. True 24/7 interval tracking requires an external scheduler/cron. After applying tracking setup in the workspace, call:
+
+```bash
+curl -H "Authorization: Bearer $CRON_SECRET" \
+  "https://your-vercel-domain/api/tracking/tick?all=1"
+```
+
+Use `?universeId=<id>` to tick one experience. The endpoint refreshes stored read-only Roblox tokens server-side, records only real returned values, classifies slot deltas, and streams updates to open dashboards. On serverless/ephemeral hosts the bundled JSON store is memory-only; attach a persistent store before relying on long histories in production.
+
+`TRACKING_DROP_THRESHOLD_PCT` and `TRACKING_SPIKE_THRESHOLD_PCT` control when a slot is marked significant (default 5%). A drop slot exposes **Generate Fix Prompt**; the server builds it from the exact slot values plus the current read-only Roblox context.
 
 ## Before production
 

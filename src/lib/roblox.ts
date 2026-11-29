@@ -39,6 +39,8 @@ export type DataBlock = {
   metrics: Record<string, string | number | boolean>;
   series: SeriesPoint[];
   seriesByMetric?: Record<string, SeriesPoint[]>;
+  /** Metric keys that Roblox returned no daily points for in this window. */
+  emptyMetrics?: string[];
 };
 
 export type Game = {
@@ -502,6 +504,12 @@ function queryWindow(days: number): { startTime: string; endTime: string } {
   return { startTime: start.toISOString(), endTime: end.toISOString() };
 }
 
+function windowLabel(window: { startTime: string; endTime: string }): string {
+  const span = Date.parse(window.endTime) - Date.parse(window.startTime);
+  const days = Math.max(1, Math.round(span / 86_400_000));
+  return `${days}-day`;
+}
+
 function extractMetricSeries(data: unknown): SeriesPoint[] {
   const values = Array.isArray(asRecord(data).values) ? (asRecord(data).values as unknown[]) : [];
   const seriesRows = values.filter((row) => Array.isArray(asRecord(row).dataPoints));
@@ -618,8 +626,11 @@ async function queryMetric(
       endpoint: safeEndpoint(endpoint),
       httpStatus: result.status,
       message: latest === undefined
-        ? `${query.metric} returned no data points for this window.`
+        ? `${query.metric} returned no data points for this ${windowLabel(window)} window.`
         : `${query.metric} returned ${series.length} daily point(s).`,
+      hint: latest === undefined
+        ? "Roblox reports analytics in UTC daily buckets and can lag by a day; low-traffic experiences may have no rows in a short window. Switch the window or check again later."
+        : undefined,
       requiredScope: "universe.analytics:read",
     }),
   };
@@ -643,11 +654,18 @@ function groupBlock(args: {
     : withValues.length
       ? "ok"
       : "unavailable";
-  const reason = !withValues.length
-    ? `${args.label} unavailable — ${failed.map((item) => item.diagnostic.message).join(" · ")}`
-    : failed.length
-      ? `Partial data — unavailable: ${failed.map((item) => `${item.metric} (${item.diagnostic.message})`).join(" · ")}.`
-      : undefined;
+  const isEmptyPoint = (result: MetricResult) =>
+    result.diagnostic.status === "partial" && (!result.diagnostic.httpStatus || result.diagnostic.httpStatus < 400);
+  const empty = failed.filter(isEmptyPoint);
+  const blocked = failed.filter((result) => !isEmptyPoint(result));
+  const failedNames = failed.map((item) => item.metric);
+  const shortList = failedNames.slice(0, 3).join(", ") + (failedNames.length > 3 ? ` +${failedNames.length - 3} more` : "");
+  const detail = blocked.length
+    ? blocked[0].diagnostic.message
+    : "Roblox uses UTC daily buckets and reporting can lag by a day; low-traffic experiences may have no rows in a short window.";
+  const reason = failed.length
+    ? `${!withValues.length ? `${args.label} returned no values` : `Partial — ${failed.length} metric(s) unavailable`} (${shortList}). ${detail}`
+    : undefined;
 
   return {
     available: withValues.length > 0,
@@ -658,6 +676,7 @@ function groupBlock(args: {
     metrics,
     series: withValues[0]?.series ?? [],
     seriesByMetric,
+    emptyMetrics: empty.map((item) => item.key),
   };
 }
 
@@ -766,6 +785,38 @@ async function fetchCatalogCounts(universeId: string, token: string): Promise<{
   return { metrics, diagnostics };
 }
 
+type TrackingSource = { value: number; key: string; label: string; source: string };
+
+/** Highest-priority real value for the daily Before / After snapshot. */
+export function trackingSource(context: GameContext): TrackingSource | null {
+  const dau = context.analytics.metrics.dailyActiveUsers;
+  if (typeof dau === "number" && Number.isFinite(dau)) {
+    return { value: dau, key: "dailyActiveUsers", label: "Daily active users", source: "analytics-query-api DailyActiveUsers" };
+  }
+  const visits = context.metadata.metrics.publicVisits;
+  if (typeof visits === "number" && Number.isFinite(visits)) {
+    return { value: visits, key: "visits", label: "Public lifetime visits", source: "games.roblox.com visits" };
+  }
+  return null;
+}
+
+/**
+ * Real value for short interval check-ins. Public presence moves within a day;
+ * when Roblox does not return it, lifetime visits or daily analytics are used.
+ * Roblox analytics itself remains daily — a slot never fabricates intraday data.
+ */
+export function intervalTrackingSource(context: GameContext): TrackingSource | null {
+  const candidates: Array<[unknown, string, string, string]> = [
+    [context.metadata.metrics.currentlyPlaying, "currentlyPlaying", "Players online now", "games/v1/games playing"],
+    [context.metadata.metrics.publicVisits, "publicVisits", "Public lifetime visits", "games/v1/games visits"],
+    [context.analytics.metrics.dailyActiveUsers, "dailyActiveUsers", "Daily active users", "analytics-query-api DailyActiveUsers"],
+  ];
+  for (const [value, key, label, source] of candidates) {
+    if (typeof value === "number" && Number.isFinite(value)) return { value, key, label, source };
+  }
+  return null;
+}
+
 async function trackingBlock(args: {
   universeId: string;
   days: number;
@@ -773,16 +824,22 @@ async function trackingBlock(args: {
   publicDetails?: GameDetails;
 }): Promise<DataBlock> {
   const dau = args.metricResults.find((result) => result.key === "dailyActiveUsers" && result.latest !== undefined);
-  const sourceValue = dau?.latest ?? args.publicDetails?.visits;
+  const publicVisits = args.publicDetails?.visits;
+  const daily: TrackingSource | null = dau?.latest !== undefined
+    ? { value: dau.latest, key: "dailyActiveUsers", label: "Daily active users", source: "analytics-query-api DailyActiveUsers" }
+    : publicVisits !== undefined
+      ? { value: publicVisits, key: "visits", label: "Public lifetime visits", source: "games.roblox.com visits" }
+      : null;
+  const sourceValue = daily?.value;
   const snapshot = sourceValue === undefined
     ? null
     : await recordDailySnapshot({
         universeId: args.universeId,
         value: sourceValue,
-        metricKey: dau ? "DailyActiveUsers" : "visits",
-        metricLabel: dau ? "Daily active users" : "Public lifetime visits",
-        source: dau ? "analytics-query-api DailyActiveUsers" : "games.roblox.com visits",
-        priority: dau ? 2 : 1,
+        metricKey: daily?.key ?? "visits",
+        metricLabel: daily?.label ?? "Public lifetime visits",
+        source: daily?.source ?? "games.roblox.com visits",
+        priority: daily?.key === "dailyActiveUsers" ? 2 : 1,
       });
 
   const stored = await readTrackingSnapshots(args.universeId, args.days);

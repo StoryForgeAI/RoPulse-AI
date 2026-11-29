@@ -16,7 +16,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Select an authorized Roblox experience first." }, { status: 400 });
   }
 
-  const days = session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 7;
+  const maxDays = session?.plan ? PLAN_TRACKING_DAYS[session.plan] : 30;
+  const requestedDays = Number(url.searchParams.get("days"));
+  const days = Number.isFinite(requestedDays) && requestedDays > 0
+    ? Math.max(1, Math.min(maxDays, Math.round(requestedDays)))
+    : maxDays;
   const force = url.searchParams.get("refresh") === "1";
   const context = await loadGameContext({ universeId, token, days, force });
   const response = NextResponse.json(context, { status: 200 });

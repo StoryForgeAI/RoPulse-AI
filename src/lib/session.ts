@@ -131,9 +131,9 @@ export type OAuthResolution = { token?: string; refreshed?: OAuthTokens };
 /**
  * Roblox access tokens live about 15 minutes. Refresh before making read-only
  * calls so an active connection does not silently fall back to "not connected".
+ * The same helper is used by the server-side cron tick, which has no cookies.
  */
-export async function readValidOAuth(request: NextRequest): Promise<OAuthResolution> {
-  const stored = readOAuth(request);
+export async function refreshOAuthTokens(stored: OAuthTokens | null): Promise<OAuthResolution> {
   if (!stored?.accessToken) return {};
   if (stored.expiresAt > Date.now() + 30_000 || !stored.refreshToken) return { token: stored.accessToken };
 
@@ -174,6 +174,10 @@ export async function readValidOAuth(request: NextRequest): Promise<OAuthResolut
   } catch {
     return {};
   }
+}
+
+export async function readValidOAuth(request: NextRequest): Promise<OAuthResolution> {
+  return refreshOAuthTokens(readOAuth(request));
 }
 
 function cookieOptions() {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readSession } from "@/lib/session";
-import { readTrackingStatus, recordTrackingEvents, type TrackingEventInput } from "@/lib/tracking";
+import { parseTrackingRangeHours, readTrackingStatus, recordTrackingEvents, type TrackingEventInput } from "@/lib/tracking";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,8 +15,18 @@ type TrackingBody = {
 /** Returns the persisted snapshot timeline and recent product events. */
 export async function GET(request: NextRequest) {
   const universeId = (request.nextUrl.searchParams.get("universeId") || "").replace(/\D/g, "").slice(0, 20);
-  const status = await readTrackingStatus(universeId);
-  return NextResponse.json(status, { headers: { "cache-control": "no-store" } });
+  const sinceHours = parseTrackingRangeHours(
+    request.nextUrl.searchParams.get("hours") || request.nextUrl.searchParams.get("range"),
+    720,
+  );
+  const status = await readTrackingStatus(universeId, { sinceHours, pointLimit: 2_000 });
+  return NextResponse.json({
+    ...status,
+    cron: {
+      secretConfigured: Boolean(process.env.TRACKING_CRON_SECRET || process.env.CRON_SECRET),
+      configured: Boolean(status.config),
+    },
+  }, { headers: { "cache-control": "no-store" } });
 }
 
 /**

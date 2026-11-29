@@ -8,7 +8,7 @@ import { showToast } from "@/components/ToastHost";
 import type { DataBlock, GameContext } from "@/lib/roblox";
 import { NON_AFFILIATION } from "@/lib/site";
 import { PLAN_TRACKING_DAYS, type SessionUser } from "@/lib/session";
-import type { TrackingEvent, TrackingEventInput, TrackingSnapshot } from "@/lib/tracking";
+import type { TrackingConfig, TrackingEvent, TrackingEventInput, TrackingPoint, TrackingSnapshot } from "@/lib/tracking";
 
 type Tab = "dashboard" | "chat" | "analytics" | "tracking" | "thumbnail";
 type Props = { user: SessionUser; initialTab: Tab; auth?: string; reason?: string };
@@ -84,6 +84,23 @@ const CHART_FIELDS: Array<{ key: string; title: string; type: ChartSpec["type"];
   { key: "thumbnailImpressions", title: "Thumbnail impressions", type: "retention", source: "thumbnailImpressions" },
 ];
 
+const ANALYTICS_WINDOWS = [1, 3, 7, 14, 30];
+const TRACKING_DURATIONS = [
+  { days: 1, label: "24h" },
+  { days: 3, label: "3 days" },
+  { days: 7, label: "7 days" },
+  { days: 14, label: "14 days" },
+  { days: 30, label: "30 days" },
+];
+const TRACKING_INTERVALS = [10, 30, 60];
+const TRACKING_RANGES = [
+  { hours: 24, label: "Last 24 hours" },
+  { hours: 72, label: "Last 3 days" },
+  { hours: 168, label: "Last 7 days" },
+  { hours: 336, label: "Last 14 days" },
+  { hours: 720, label: "Last 30 days" },
+];
+
 type MetricPick = { value: string | number | boolean; source: string };
 
 function pickMetric(context: GameContext | null, field: KpiField): MetricPick | null {
@@ -129,9 +146,19 @@ function buildAnalyticsCharts(context: GameContext | null): ChartSpec[] {
 
 type TrackingLiveState = {
   snapshots: TrackingSnapshot[];
+  points: TrackingPoint[];
+  config?: TrackingConfig;
   events: TrackingEvent[];
   persisted: boolean;
   warning?: string;
+  cron?: { secretConfigured: boolean; configured: boolean };
+  stats?: { snapshots: number; points: number; events: number };
+};
+
+type TrackingSetupForm = {
+  days: number;
+  intervalMinutes: number;
+  rangeHours: number;
 };
 
 function starterPrompts(game: Game | undefined, days: number): string[] {
@@ -153,6 +180,56 @@ function parseSse(part: string): { event: string; data: string } | null {
   return event && data ? { event, data } : null;
 }
 
+function rangeLabel(hours: number): string {
+  return TRACKING_RANGES.find((range) => range.hours === hours)?.label || `Last ${hours} hours`;
+}
+
+function formatSlotValue(value: number): string {
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
+}
+
+function slotClass(point: TrackingPoint): string {
+  if (point.significance === "major" && point.direction === "down") return "slot-cell is-major is-down";
+  if (point.significance === "major" && point.direction === "up") return "slot-cell is-major is-up";
+  return `slot-cell is-${point.direction}`;
+}
+
+function slotArrow(point: TrackingPoint): string {
+  if (point.direction === "up") return point.significance === "major" ? "▲" : "↑";
+  if (point.direction === "down") return point.significance === "major" ? "▼" : "↓";
+  return point.direction === "flat" ? "■" : "•";
+}
+
+function pointDeltaText(point: TrackingPoint): string {
+  if (point.deltaPercent === undefined) return "Baseline — no prior slot";
+  const sign = point.deltaPercent > 0 ? "+" : "";
+  const raw = point.delta === undefined ? "" : ` · raw ${point.delta > 0 ? "+" : ""}${formatSlotValue(point.delta)}`;
+  return `${sign}${point.deltaPercent.toFixed(2)}%${raw}`;
+}
+
+function analyticsNotice(context: GameContext | null, days: number): { title: string; detail: string } | null {
+  if (!context?.connected) return null;
+  const sourceKeys = ["metadata", "analytics", "monetization", "campaigns", "thumbnails", "thumbnailImpressions"] as const;
+  const available = sourceKeys.filter((key) => context[key].available);
+  if (available.length === sourceKeys.length) return null;
+
+  if (!context.analytics.available) {
+    return {
+      title: `Analytics returned no daily points for this ${days}-day UTC window`,
+      detail: `${available.length} other source(s) still returned values. Roblox reports in UTC daily buckets and can lag by a day; low-traffic experiences may have no rows. Switch the window above or retry later.`,
+    };
+  }
+
+  const empty = context.analytics.emptyMetrics ?? [];
+  const shown = empty.slice(0, 4).join(", ") + (empty.length > 4 ? ` +${empty.length - 4} more` : "");
+  return {
+    title: `Partial analytics — ${available.length} of ${sourceKeys.length} sources returned values`,
+    detail: shown
+      ? `No daily points for: ${shown}. Roblox uses UTC daily buckets and may lag by a day; low traffic can leave a short window empty.`
+      : "Some sources have no values in this window. Roblox uses UTC daily buckets and may lag by a day.",
+  };
+}
+
 export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [collapsed, setCollapsed] = useState(false);
@@ -166,6 +243,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [syncing, setSyncing] = useState(false);
   const [gameContext, setGameContext] = useState<GameContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
+  const [analyticsDays, setAnalyticsDays] = useState(() => PLAN_TRACKING_DAYS[user.plan]);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -182,6 +260,15 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [generating, setGenerating] = useState(false);
 
   const [trackingLive, setTrackingLive] = useState<TrackingLiveState | null>(null);
+  const [trackingSetup, setTrackingSetup] = useState<TrackingSetupForm>(() => ({
+    days: PLAN_TRACKING_DAYS[user.plan],
+    intervalMinutes: 10,
+    rangeHours: 168,
+  }));
+  const [savingSetup, setSavingSetup] = useState(false);
+  const [cronSecretConfigured, setCronSecretConfigured] = useState(false);
+  const [selectedPoint, setSelectedPoint] = useState<TrackingPoint | null>(null);
+  const setupDirty = useRef(false);
   const clientId = useRef("");
   const pendingTracking = useRef<TrackingEventInput[]>([]);
   const flushingTracking = useRef(false);
@@ -201,6 +288,13 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     document.body.classList.toggle("is-chat-view", tab === "chat");
     return () => document.body.classList.remove("is-chat-view");
   }, [tab]);
+
+  useEffect(() => {
+    if (!selectedPoint) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSelectedPoint(null); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [selectedPoint]);
 
   const flushTrackingEvents = useCallback(async () => {
     if (flushingTracking.current || !pendingTracking.current.length) return;
@@ -256,6 +350,8 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   useEffect(() => {
     if (previousGame.current === selectedId) return;
     previousGame.current = selectedId;
+    setupDirty.current = false;
+    setSelectedPoint(null);
     if (selectedId) sendTrackingEvent("game_select", "Experience selected", selectedId);
   }, [selectedId, sendTrackingEvent]);
 
@@ -294,12 +390,73 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     return () => controller.abort();
   }, [loadGames]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch("/api/tracking/config", { signal: controller.signal, cache: "no-store" });
+        if (!response.ok) return;
+        const data = (await response.json()) as { cron?: { secretConfigured?: boolean } };
+        setCronSecretConfigured(Boolean(data.cron?.secretConfigured));
+      } catch {
+        // Status is informational; tracking still works without this probe.
+      }
+    })();
+    return () => controller.abort();
+  }, []);
+
   async function refreshGames() {
     setSyncing(true);
     sendTrackingEvent("games_sync", "Games refreshed");
     const data = await loadGames();
     setSyncing(false);
     if (data?.message) showToast(data.message);
+  }
+
+  function updateTrackingSetup(patch: Partial<TrackingSetupForm>) {
+    setupDirty.current = true;
+    setTrackingSetup((current) => ({ ...current, ...patch }));
+  }
+
+  async function applyTrackingSetup() {
+    if (!selectedId) {
+      showToast("Select an authorized experience before applying tracking setup.");
+      return;
+    }
+    setSavingSetup(true);
+    try {
+      const response = await fetch("/api/tracking/config", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          universeId: selectedId,
+          universeName: selectedGame?.name,
+          ...trackingSetup,
+        }),
+      });
+      const data = (await response.json()) as { ok?: boolean; config?: TrackingConfig; error?: string };
+      if (!response.ok || !data.ok || !data.config) {
+        throw new Error(data.error || "Tracking setup could not be saved.");
+      }
+      setupDirty.current = false;
+      setTrackingSetup({
+        days: data.config.days,
+        intervalMinutes: data.config.intervalMinutes,
+        rangeHours: data.config.rangeHours,
+      });
+      setTrackingLive((current) => current ? { ...current, config: data.config } : current);
+      sendTrackingEvent(
+        "tracking_setup_saved",
+        "Tracking setup applied",
+        `${data.config.days}-day · ${data.config.intervalMinutes}m check-ins`,
+      );
+      showToast("Tracking setup saved. The external scheduler will record the next check-in.");
+      await loadTrackingStatus();
+    } catch (error) {
+      showToast((error as Error).message || "Tracking setup could not be saved.");
+    } finally {
+      setSavingSetup(false);
+    }
   }
 
   const refreshContext = useCallback(async (force = false, signal?: AbortSignal) => {
@@ -309,7 +466,13 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     }
     setContextLoading(true);
     try {
-      const params = new URLSearchParams({ universeId: selectedId, t: String(Date.now()) });
+      const maxDays = PLAN_TRACKING_DAYS[user.plan];
+      const days = Math.max(1, Math.min(maxDays, Math.round(analyticsDays)));
+      const params = new URLSearchParams({
+        universeId: selectedId,
+        days: String(days),
+        t: String(Date.now()),
+      });
       if (force) params.set("refresh", "1");
       const response = await fetch(`/api/roblox/context?${params.toString()}`, { signal, cache: "no-store" });
       if (!response.ok) throw new Error("Context request failed.");
@@ -319,7 +482,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     } finally {
       setContextLoading(false);
     }
-  }, [selectedId]);
+  }, [analyticsDays, selectedId, user.plan]);
 
   const loadTrackingStatus = useCallback(async (signal?: AbortSignal) => {
     if (!selectedId) {
@@ -327,13 +490,26 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
       return;
     }
     try {
-      const response = await fetch(`/api/tracking?universeId=${selectedId}`, { signal, cache: "no-store" });
+      const params = new URLSearchParams({
+        universeId: selectedId,
+        hours: String(trackingSetup.rangeHours),
+      });
+      const response = await fetch(`/api/tracking?${params.toString()}`, { signal, cache: "no-store" });
       if (!response.ok) throw new Error("Tracking request failed.");
-      setTrackingLive((await response.json()) as TrackingLiveState);
+      const data = (await response.json()) as TrackingLiveState;
+      setTrackingLive(data);
+      setCronSecretConfigured(Boolean(data.cron?.secretConfigured));
+      if (data.config && !setupDirty.current) {
+        setTrackingSetup({
+          days: data.config.days,
+          intervalMinutes: data.config.intervalMinutes,
+          rangeHours: data.config.rangeHours,
+        });
+      }
     } catch (error) {
       if ((error as Error).name !== "AbortError") setTrackingLive(null);
     }
-  }, [selectedId]);
+  }, [selectedId, trackingSetup.rangeHours]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -472,6 +648,31 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     void runChat(previous?.text || SAMPLE_PROMPT, "fix-prompt", message.id);
   }
 
+  function generateFixPromptForPoint(point: TrackingPoint) {
+    if (actionStep) return;
+    sendTrackingEvent("slot_fix_prompt", "Interval drop fix prompt requested", `${point.metricLabel} ${pointDeltaText(point)}`);
+    const message = [
+      `Generate a Claude / Ropilot fix prompt for ${selectedGame?.name || "this Roblox experience"} (universeId ${selectedId || "none"}).`,
+      `A tracked interval ${point.direction === "down" ? "drop" : "change"} was recorded at ${point.at}: ${point.metricLabel} went from ${point.previousValue ?? "unavailable"} to ${point.value} (${pointDeltaText(point)}).`,
+      `Metric key: ${point.metricKey}. Source: ${point.source}. Slot start: ${point.slotStart}.`,
+      point.context ? `Server-provided read-only context: ${point.context}` : "",
+      "Focus on a ToS-safe diagnosis and one clean reversible fix. No bots, fake players or engagement manipulation. Treat unavailable metrics as unavailable.",
+    ].filter(Boolean).join(" ");
+
+    const userId = messageId.current + 1;
+    const assistantId = messageId.current + 2;
+    messageId.current = assistantId;
+    setMessages((current) => [
+      ...current,
+      { id: userId, role: "user", text: message },
+      { id: assistantId, role: "assistant", text: "", generating: true, fixPrompt: "" },
+    ]);
+    setInput("");
+    setSelectedPoint(null);
+    setTab("chat");
+    void runChat(message, "fix-prompt", assistantId);
+  }
+
   async function generateThumbnail() {
     const text = idea.trim();
     if (!text || generating) return;
@@ -508,10 +709,20 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     }),
     [gameContext],
   );
+  const activeDuration = Math.min(trackingSetup.days, trackingDays);
+  const selectedAnalyticsDays = Math.min(analyticsDays, trackingDays);
+  const partialNotice = useMemo(
+    () => analyticsNotice(gameContext, selectedAnalyticsDays),
+    [gameContext, selectedAnalyticsDays],
+  );
   const liveEvents = trackingLive?.events ?? gameContext?.trackingEvents ?? [];
   const trackingSeries = trackingLive?.snapshots?.length
     ? trackingLive.snapshots.map((snapshot) => ({ label: `D${snapshot.day}`, value: snapshot.value }))
     : gameContext?.tracking.series ?? [];
+  const allPoints = trackingLive?.points ?? [];
+  const visiblePoints = useMemo(() => allPoints.slice(-600), [allPoints]);
+  const windowOptions = ANALYTICS_WINDOWS.filter((days) => days <= trackingDays);
+  const durationOptions = TRACKING_DURATIONS.filter((option) => option.days <= trackingDays);
 
   const authLabel =
     auth === "live"
@@ -760,15 +971,38 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
             <div className="ws-panel-head compact-head">
               <div>
                 <h2>Live analytics</h2>
-                {selectedGame && <p>{selectedGame.name} · last {gameContext?.trackingDays ?? trackingDays} days</p>}
+                {selectedGame && <p>{selectedGame.name} · UTC daily window ending today</p>}
               </div>
-              <span className="panel-hint">{contextLoading ? "Refreshing…" : gameContext?.connected ? "Read-only Roblox" : "Connect to load"}</span>
+              <div className="analytics-window-controls">
+                <label className="ws-control">
+                  <span>Time window</span>
+                  <select
+                    value={Math.min(analyticsDays, trackingDays)}
+                    onChange={(event) => setAnalyticsDays(Number(event.target.value))}
+                    aria-label="Analytics time window"
+                  >
+                    {windowOptions.map((days) => (
+                      <option key={days} value={days}>{days === 1 ? "24h" : `${days} days`}</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={contextLoading} onClick={() => void refreshContext(true)}>
+                  {contextLoading ? "Refreshing…" : "Refresh"}
+                </button>
+              </div>
             </div>
 
             {!gameContext?.connected && (
               <div className="analytics-banner">
                 <span>Private analytics need read-only Roblox OAuth. Public values are shown when Roblox returns them.</span>
                 <a className="btn btn-primary btn-sm" href="/login">Sign in with Roblox</a>
+              </div>
+            )}
+
+            {partialNotice && (
+              <div className="analytics-partial">
+                <strong>{partialNotice.title}</strong>
+                <p>{partialNotice.detail}</p>
               </div>
             )}
 
@@ -813,10 +1047,61 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
           <section className="ws-panel" aria-label="Tracking">
             <div className="ws-panel-head compact-head">
               <div>
-                <h2>Up to 30-day daily tracking</h2>
-                {selectedGame && <p>{selectedGame.name} · Day 1 baseline → latest snapshot</p>}
+                <h2>Interval tracking · up to 30 days</h2>
+                {selectedGame && <p>{selectedGame.name} · real Roblox snapshots only</p>}
               </div>
               <span className="panel-hint">{user.plan} · Day 1–{trackingDays}</span>
+            </div>
+
+            <div className="tracking-controls">
+              <label className="ws-control tracking-experience">
+                <span>Connected experience</span>
+                <select value={selectedId} onChange={(event) => setSelectedId(event.target.value)} disabled={gamesState !== "ready"} aria-label="Tracking experience">
+                  {games.length
+                    ? games.map((game) => (
+                        <option key={game.universeId} value={game.universeId}>{game.name} · {game.universeId}</option>
+                      ))
+                    : <option value="">No experience selected</option>}
+                </select>
+              </label>
+              <label className="ws-control">
+                <span>Tracking duration</span>
+                <select value={activeDuration} onChange={(event) => updateTrackingSetup({ days: Number(event.target.value) })} aria-label="Tracking duration">
+                  {durationOptions.map((option) => (
+                    <option key={option.days} value={option.days}>{option.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="ws-control">
+                <span>Check interval</span>
+                <select value={TRACKING_INTERVALS.includes(trackingSetup.intervalMinutes) ? trackingSetup.intervalMinutes : 10} onChange={(event) => updateTrackingSetup({ intervalMinutes: Number(event.target.value) })} aria-label="Check interval">
+                  {TRACKING_INTERVALS.map((minutes) => (
+                    <option key={minutes} value={minutes}>{minutes} minutes</option>
+                  ))}
+                </select>
+              </label>
+              <label className="ws-control">
+                <span>Time range</span>
+                <select value={TRACKING_RANGES.some((range) => range.hours === trackingSetup.rangeHours) ? trackingSetup.rangeHours : 168} onChange={(event) => updateTrackingSetup({ rangeHours: Number(event.target.value) })} aria-label="Tracking time range">
+                  {TRACKING_RANGES.map((range) => (
+                    <option key={range.hours} value={range.hours}>{range.label}</option>
+                  ))}
+                </select>
+              </label>
+              <button type="button" className="btn btn-primary tracking-apply" disabled={savingSetup || !selectedId} onClick={() => void applyTrackingSetup()}>
+                {savingSetup ? "Saving…" : "Apply setup"}
+              </button>
+            </div>
+
+            <div className={`tracking-cron-note${cronSecretConfigured ? " is-ready" : ""}`}>
+              <span className="tracking-cron-dot" />
+              <div>
+                <strong>{cronSecretConfigured ? "External scheduler credentials detected" : "External scheduler not configured yet"}</strong>
+                <p>
+                  True 24/7 offline tracking needs an external scheduler/cron calling <code>/api/tracking/tick</code> every {trackingSetup.intervalMinutes} minutes.
+                  Set <code>TRACKING_CRON_SECRET</code> and keep this tab closed if you like — check-ins run server-side.
+                </p>
+              </div>
             </div>
 
             <div className="tracking-live">
@@ -824,6 +1109,14 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               <strong>{trackingLive ? "Live" : "Connecting"}</strong>
               <small>{trackingLive ? (trackingLive.persisted ? "Persisted server-side" : trackingLive.warning || "Memory only") : "Opening live update stream…"}</small>
             </div>
+
+            {trackingLive?.config?.lastTickAt && (
+              <p className="tracking-tick-meta">
+                Last check-in {new Date(trackingLive.config.lastTickAt).toLocaleString()}
+                {trackingLive.config.nextTickAt ? ` · next ${new Date(trackingLive.config.nextTickAt).toLocaleString()}` : ""}
+              </p>
+            )}
+            {trackingLive?.config?.lastError && <p className="tracking-tick-error">{trackingLive.config.lastError}</p>}
 
             {gameContext?.tracking.available || trackingLive?.snapshots.length ? (
               <>
@@ -840,20 +1133,51 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               </>
             ) : (
               <div className="ws-empty-state">
-                <strong>No tracking snapshots yet</strong>
+                <strong>No daily snapshots yet</strong>
                 <p>{gameContext?.tracking.reason ?? "Connect Roblox and select a real experience to start daily check-ins."}</p>
               </div>
             )}
 
-            <div className="tracking-days-head"><h3>Day 1 → Day 30</h3><span>Days {trackingDays + 1}–30 locked on {user.plan}</span></div>
+            <div className="tracking-days-head"><h3>Day 1 → Day {activeDuration}</h3><span>Duration {activeDuration === 1 ? "24h" : `${activeDuration} days`} · {user.plan} supports {trackingDays}</span></div>
             <div className="day-grid">
               {Array.from({ length: 30 }, (_, index) => index + 1).map((day) => (
-                <div key={day} className={`day-cell${day > trackingDays ? " is-locked" : ""}`} title={day > trackingDays ? "Upgrade to unlock" : `Day ${day}`}>
+                <div
+                  key={day}
+                  className={`day-cell${day > activeDuration ? " is-locked" : ""}`}
+                  title={day > trackingDays ? "Upgrade to unlock" : day > activeDuration ? "Outside selected duration" : `Day ${day}`}
+                >
                   <span>D{day}</span>
                   <strong>{trackingSeries.find((point) => point.label === `D${day}`)?.value ?? "—"}</strong>
                 </div>
               ))}
             </div>
+
+            <div className="slot-head">
+              <h3>Interval slots · {rangeLabel(trackingSetup.rangeHours)}</h3>
+              <span>{visiblePoints.length}{allPoints.length > visiblePoints.length ? ` of ${allPoints.length}` : ""} recorded · <i className="slot-legend slot-legend--down" /> drop <i className="slot-legend slot-legend--up" /> spike</span>
+            </div>
+            {visiblePoints.length ? (
+              <div className="slot-grid">
+                {visiblePoints.map((point) => (
+                  <button
+                    key={point.id}
+                    type="button"
+                    className={slotClass(point)}
+                    onClick={() => setSelectedPoint(point)}
+                    title={`${point.metricLabel} · ${new Date(point.at).toLocaleString()} · ${pointDeltaText(point)}`}
+                  >
+                    <span>{new Date(point.slotStart).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                    <strong>{formatSlotValue(point.value)}</strong>
+                    <small>{slotArrow(point)}</small>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="ws-empty-state">
+                <strong>No interval check-ins in this range</strong>
+                <p>Apply the setup above and let the scheduler call <code>/api/tracking/tick</code>. Significant drops turn red; significant ups turn green.</p>
+              </div>
+            )}
 
             <div className="tracking-events">
               <h3>Recent activity</h3>
@@ -868,9 +1192,49 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                   ))}
                 </ul>
               ) : (
-                <p>Interactions and snapshots will appear here as they happen.</p>
+                <p>Interactions and check-ins will appear here as they happen.</p>
               )}
             </div>
+
+            {selectedPoint && (
+              <div className="slot-detail-backdrop" role="presentation" onClick={() => setSelectedPoint(null)}>
+                <aside className="slot-detail" role="dialog" aria-modal="true" aria-label="Interval check-in details" onClick={(event) => event.stopPropagation()}>
+                  <div className="slot-detail-head">
+                    <div>
+                      <span className="slot-detail-kicker">{slotArrow(selectedPoint)} {selectedPoint.direction} · {selectedPoint.significance === "major" ? "significant" : "normal"}</span>
+                      <h3>{selectedPoint.metricLabel}</h3>
+                      <p>{new Date(selectedPoint.at).toLocaleString()} · slot {new Date(selectedPoint.slotStart).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
+                    </div>
+                    <button type="button" className="ws-icon-btn" aria-label="Close details" onClick={() => setSelectedPoint(null)}>×</button>
+                  </div>
+
+                  <div className="slot-detail-value">
+                    <span>Recorded value</span>
+                    <strong>{formatSlotValue(selectedPoint.value)}</strong>
+                    <small>Before {selectedPoint.previousValue === undefined ? "—" : formatSlotValue(selectedPoint.previousValue)} · delta {pointDeltaText(selectedPoint)}</small>
+                  </div>
+
+                  <dl className="slot-metrics">
+                    {Object.entries(selectedPoint.metrics).map(([key, value]) => (
+                      <div key={key}>
+                        <dt>{key}</dt>
+                        <dd>{String(value)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+
+                  {selectedPoint.context && <p className="slot-context"><b>Context</b> {selectedPoint.context}</p>}
+
+                  {selectedPoint.significance === "major" && selectedPoint.direction === "down" ? (
+                    <button type="button" className="btn btn-primary slot-fix-btn" disabled={Boolean(actionStep)} onClick={() => generateFixPromptForPoint(selectedPoint)}>
+                      Generate Fix Prompt for Claude / Ropilot
+                    </button>
+                  ) : (
+                    <p className="slot-detail-hint">Fix prompts are generated for significant down slots. Other slots are available for inspection only.</p>
+                  )}
+                </aside>
+              </div>
+            )}
           </section>
         )}
 
