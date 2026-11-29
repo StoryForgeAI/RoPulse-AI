@@ -1,98 +1,12 @@
 "use client";
 
-import { useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
 
-type Scenario = {
-  id: string;
-  tab: string;
-  window: string;
-  title: string;
-  finding: string;
-  before: number;
-  after: number;
-  delta: string;
-  signal: string;
-  prompt: string;
-};
+const fixPrompt =
+  "RoPulse AI fix prompt — Claude / Ropilot ready\nRead-only analytics: retention falls to 38% at tutorial step 3 (Day 1 → Day 7).\nTask: explain the likely cause and suggest 3 first-60-second changes.\nThen track Before vs. After daily, up to Day 30.\nRules: ToS-safe analytics only. No bots or engagement manipulation.";
 
-const scenarios: Scenario[] = [
-  {
-    id: "tutorial",
-    tab: "Tutorial exit",
-    window: "Day 1 → Day 7",
-    title: "Players quit at step 3 of the tutorial",
-    finding: "58% of new players never reach the first objective. The drop starts at the 90-second mark.",
-    before: 38,
-    after: 58,
-    delta: "+20 pts",
-    signal: "Tutorial completion",
-    prompt: `Claude / Ropilot fix prompt — RoPulse AI (read-only analytics)
-
-Window: Day 1 → Day 7 (tracking runs up to Day 30, depending on plan)
-Finding: ${"58%"} of new players quit at tutorial step 3, around 90 seconds.
-Before: 38% reach the first objective. Target After: 58%.
-
-Task:
-1. Identify the 3 most likely causes of this early drop-off.
-2. Propose 3 concrete changes to the first 60 seconds (UI, pacing, reward).
-3. Write a short 2-line changelog note for the game.
-
-Rules: read-only diagnosis only. No bots, no scripts, no engagement manipulation. Keep it Roblox ToS-safe.`,
-  },
-  {
-    id: "ads",
-    tab: "Ad traffic mismatch",
-    window: "Day 7 → Day 14",
-    title: "Paid traffic bounces on the spawn island",
-    finding: "Ad campaigns bring clicks, but 71% leave before interacting with the main lobby.",
-    before: 42,
-    after: 61,
-    delta: "+19 pts",
-    signal: "Ad click → lobby entry",
-    prompt: `Claude / Ropilot fix prompt — RoPulse AI (read-only analytics)
-
-Window: Day 7 → Day 14 (tracking runs up to Day 30, depending on plan)
-Finding: ad click-through is healthy, but 71% of paid visitors bounce on the spawn island.
-Before: 42% reach the main lobby. Target After: 61%.
-
-Task:
-1. Explain the likely mismatch between ad creative and the first in-game experience.
-2. Suggest 3 fixes: creative alignment, spawn flow, and first-action clarity.
-3. Give 3 metrics to watch over the next 7 days.
-
-Rules: read-only diagnosis only. No bots, no scripts, no engagement manipulation. Keep it Roblox ToS-safe.`,
-  },
-  {
-    id: "return",
-    tab: "Return visits",
-    window: "Day 14 → Day 30",
-    title: "Returning players lose the daily quest loop",
-    finding: "Day-14 retention holds, but session length drops sharply when daily quests finish early.",
-    before: 31,
-    after: 52,
-    delta: "+21 pts",
-    signal: "Day-14 returning players",
-    prompt: `Claude / Ropilot fix prompt — RoPulse AI (read-only analytics)
-
-Window: Day 14 → Day 30 (full 30-day tracking on Pro / Studio)
-Finding: returning players finish daily quests quickly, then leave; session length falls.
-Before: 31% return on Day 30. Target After: 52%.
-
-Task:
-1. Diagnose why the daily loop runs out of content.
-2. Propose 3 lightweight retention changes with clear trade-offs.
-3. Describe a Before vs. After check for Day 30.
-
-Rules: read-only diagnosis only. No bots, no scripts, no engagement manipulation. Keep it Roblox ToS-safe.`,
-  },
-];
-
-/** Interactive hero demo: pick a sample leak, see the diagnosis and copy the fix prompt. */
+/** Single-focus analytics card: one curve, one insight, one compact Before/After badge. */
 export function LeakDemo() {
-  const [activeId, setActiveId] = useState(scenarios[0].id);
-  const active = scenarios.find((scenario) => scenario.id === activeId) ?? scenarios[0];
-
   return (
     <div className="leak-demo" id="leak-demo">
       <div className="leak-demo-bar">
@@ -105,64 +19,62 @@ export function LeakDemo() {
         <span className="demo-badge">Read-only</span>
       </div>
 
-      <div className="demo-scenarios" role="group" aria-label="Choose a sample leak">
-        {scenarios.map((scenario) => (
-          <button
-            className={`demo-tab${scenario.id === active.id ? " is-active" : ""}`}
-            type="button"
-            key={scenario.id}
-            aria-pressed={scenario.id === active.id}
-            onClick={() => setActiveId(scenario.id)}
-          >
-            {scenario.tab}
-          </button>
-        ))}
-      </div>
-
-      <div className="demo-body">
-        <div className="demo-diagnosis">
-          <div className="demo-window">
-            <span>Diagnosis window</span>
-            <strong>{active.window}</strong>
+      <div className="demo-card">
+        <div className="demo-metric">
+          <div className="demo-metric-head">
+            <span className="demo-kicker">Early retention · Day 1 → Day 7</span>
+            <span className="demo-metric-value">
+              38<span>%</span>
+            </span>
           </div>
-          <h3>{active.title}</h3>
-          <p>{active.finding}</p>
 
-          <div className="before-after" aria-label={`${active.signal}: Before ${active.before}%, After target ${active.after}%`}>
-            <div className="compare-row">
-              <span className="compare-label">Before</span>
-              <div className="compare-track">
-                <div className="compare-fill compare-fill--before" style={{ width: `${active.before}%` }} />
-              </div>
-              <strong>{active.before}%</strong>
-            </div>
-            <div className="compare-row">
-              <span className="compare-label">After</span>
-              <div className="compare-track">
-                <div className="compare-fill compare-fill--after" style={{ width: `${active.after}%` }} />
-              </div>
-              <strong>{active.after}%</strong>
-            </div>
-            <div className="compare-foot">
-              <span>{active.signal}</span>
-              <span className="compare-delta">{active.delta} target</span>
-            </div>
+          <svg className="demo-curve" viewBox="0 0 420 130" preserveAspectRatio="none" role="img" aria-label="Retention curve dropping sharply in the first week">
+            <defs>
+              <linearGradient id="demoArea" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#3FD8E8" stopOpacity="0.28" />
+                <stop offset="100%" stopColor="#3FD8E8" stopOpacity="0" />
+              </linearGradient>
+              <linearGradient id="demoLine" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stopColor="#5B8CFF" />
+                <stop offset="55%" stopColor="#3FD8E8" />
+                <stop offset="100%" stopColor="#34D399" />
+              </linearGradient>
+            </defs>
+            <path d="M0 34 C50 36 78 42 112 58 C146 74 168 92 214 96 C268 100 330 94 420 88 L420 130 L0 130 Z" fill="url(#demoArea)" />
+            <path d="M0 34 C50 36 78 42 112 58 C146 74 168 92 214 96 C268 100 330 94 420 88" fill="none" stroke="url(#demoLine)" strokeWidth="2.6" strokeLinecap="round" />
+            <circle cx="112" cy="58" r="4.5" fill="#3FD8E8" stroke="#11131C" strokeWidth="2" />
+            <circle cx="112" cy="58" r="9" fill="#3FD8E8" fillOpacity="0.12" />
+          </svg>
+
+          <div className="demo-curve-labels" aria-hidden="true">
+            <span>Day 1</span>
+            <span>Day 7</span>
+            <span>Day 14</span>
+            <span>Day 30</span>
           </div>
+
+          <p className="demo-insight">
+            Players drop off at tutorial step 3 — about 58% never reach the first objective.
+          </p>
         </div>
 
-        <div className="demo-prompt">
-          <div className="prompt-head">
-            <span>Fix prompt · Claude / Ropilot ready</span>
-            <CopyButton
-              text={active.prompt}
-              label="Copy prompt"
-              copiedLabel="Copied"
-              message="Prompt copied — paste it into Claude or Ropilot."
-              className="prompt-copy"
-            />
+        <div className="demo-side">
+          <div className="demo-before-after">
+            <span className="demo-side-label">Before / After</span>
+            <strong>
+              38% <span>→</span> 58%
+            </strong>
+            <span className="demo-delta">+20 pts · up to Day 30</span>
           </div>
-          <pre>{active.prompt}</pre>
-          <p className="prompt-note">Track the result daily, up to Day 30, then compare Before vs. After.</p>
+
+          <CopyButton
+            text={fixPrompt}
+            label="Copy fix prompt"
+            copiedLabel="Copied"
+            message="Prompt copied — paste it into Claude or Ropilot."
+            className="btn btn-secondary demo-copy"
+          />
+          <p className="demo-footnote">Claude / Ropilot ready · read-only analytics</p>
         </div>
       </div>
     </div>
