@@ -5,7 +5,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { InlineChart, type ChartSpec } from "@/components/InlineChart";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { showToast } from "@/components/ToastHost";
-import type { DataBlock, GameContext } from "@/lib/roblox";
+import type { DataBlock, DataStatus, GameContext, GameThumbnail } from "@/lib/roblox";
 import { NON_AFFILIATION } from "@/lib/site";
 import { PLAN_TRACKING_DAYS, type SessionUser } from "@/lib/session";
 import type { TrackingConfig, TrackingEvent, TrackingEventInput, TrackingPoint, TrackingSnapshot } from "@/lib/tracking";
@@ -85,6 +85,15 @@ const CHART_FIELDS: Array<{ key: string; title: string; type: ChartSpec["type"];
 ];
 
 const ANALYTICS_WINDOWS = [1, 3, 7, 14, 30];
+const ANALYTICS_SOURCE_KEYS = ["metadata", "analytics", "monetization", "campaigns", "thumbnails", "thumbnailImpressions"] as const;
+const ANALYTICS_SOURCE_LABELS: Record<(typeof ANALYTICS_SOURCE_KEYS)[number], string> = {
+  metadata: "Game metadata",
+  analytics: "Roblox Analytics",
+  monetization: "Monetization",
+  campaigns: "Ad campaigns",
+  thumbnails: "Thumbnail images",
+  thumbnailImpressions: "Thumbnail impressions",
+};
 const TRACKING_DURATIONS = [
   { days: 1, label: "24h" },
   { days: 3, label: "3 days" },
@@ -209,7 +218,7 @@ function pointDeltaText(point: TrackingPoint): string {
 
 function analyticsNotice(context: GameContext | null, days: number): { title: string; detail: string } | null {
   if (!context?.connected) return null;
-  const sourceKeys = ["metadata", "analytics", "monetization", "campaigns", "thumbnails", "thumbnailImpressions"] as const;
+  const sourceKeys = ANALYTICS_SOURCE_KEYS;
   const available = sourceKeys.filter((key) => context[key].available);
   if (available.length === sourceKeys.length) return null;
 
@@ -230,6 +239,62 @@ function analyticsNotice(context: GameContext | null, days: number): { title: st
   };
 }
 
+type BadgeTone = "ok" | "pending" | "warn" | "critical" | "loading";
+
+function statusTone(status: DataStatus | undefined): BadgeTone {
+  if (status === "ok") return "ok";
+  if (status === "pending" || status === "partial") return "pending";
+  if (status === "error") return "critical";
+  return "warn";
+}
+
+function statusLabel(status: DataStatus | undefined): string {
+  if (status === "ok") return "Returned";
+  if (status === "pending") return "No data points";
+  if (status === "partial") return "Partial";
+  if (status === "error") return "Error";
+  if (status === "unavailable") return "Unavailable";
+  return "Not loaded";
+}
+
+function firstUrl(value: unknown): string | undefined {
+  return typeof value === "string" && value.startsWith("https://") ? value : undefined;
+}
+
+function kpiStatus(
+  context: GameContext | null,
+  field: KpiField,
+  picked: MetricPick | null,
+  loading: boolean,
+): { label: string; tone: BadgeTone; detail: string } {
+  if (picked) return { label: "Returned", tone: "ok", detail: picked.source };
+  if (loading) return { label: "Syncing", tone: "loading", detail: "Checking read-only Roblox sources" };
+  if (!context) return { label: "Not loaded", tone: "pending", detail: "Refresh / Sync to load values" };
+  if (!context.connected) return { label: "Sign in needed", tone: "warn", detail: "Private metrics require Roblox OAuth" };
+
+  for (const source of field.sources) {
+    const block = context[source] as DataBlock | undefined;
+    if (!block) continue;
+    const emptyMatch = block.emptyMetrics?.some((key) => field.keys.some((candidate) => candidate.toLowerCase() === key.toLowerCase()));
+    if (emptyMatch || block.status === "pending") {
+      return { label: "No data points", tone: "pending", detail: "UTC daily bucket may still be empty" };
+    }
+    if (block.status === "error" || block.status === "unavailable") {
+      return { label: "Unavailable", tone: "warn", detail: block.reason || "Roblox did not return this source" };
+    }
+  }
+  return { label: "No value", tone: "pending", detail: "Roblox returned the source but not this metric" };
+}
+
+function metricSummary(block: DataBlock | undefined): string {
+  if (!block) return "No source response yet";
+  const entries = Object.entries(block.metrics).filter(
+    ([key, value]) => key !== "metricCount" && !(typeof value === "string" && value.startsWith("https://")),
+  );
+  if (!entries.length) return block.reason || "No values returned";
+  return entries.slice(0, 3).map(([key, value]) => `${key}=${String(value)}`).join(" · ");
+}
+
 export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [collapsed, setCollapsed] = useState(false);
@@ -243,7 +308,11 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [syncing, setSyncing] = useState(false);
   const [gameContext, setGameContext] = useState<GameContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState("");
   const [analyticsDays, setAnalyticsDays] = useState(() => PLAN_TRACKING_DAYS[user.plan]);
+  const [thumbnail, setThumbnail] = useState<GameThumbnail | null>(null);
+  const [thumbnailLoading, setThumbnailLoading] = useState(false);
+  const [thumbnailImageFailed, setThumbnailImageFailed] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -266,6 +335,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     rangeHours: 168,
   }));
   const [savingSetup, setSavingSetup] = useState(false);
+  const [checkingIn, setCheckingIn] = useState(false);
   const [cronSecretConfigured, setCronSecretConfigured] = useState(false);
   const [selectedPoint, setSelectedPoint] = useState<TrackingPoint | null>(null);
   const setupDirty = useRef(false);
@@ -459,17 +529,19 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     }
   }
 
-  const refreshContext = useCallback(async (force = false, signal?: AbortSignal) => {
-    if (!selectedId) {
+  const refreshContext = useCallback(async (force = false, signal?: AbortSignal, universeId = selectedId) => {
+    if (!universeId) {
       setGameContext(null);
+      setContextError("");
       return;
     }
     setContextLoading(true);
+    setContextError("");
     try {
       const maxDays = PLAN_TRACKING_DAYS[user.plan];
       const days = Math.max(1, Math.min(maxDays, Math.round(analyticsDays)));
       const params = new URLSearchParams({
-        universeId: selectedId,
+        universeId,
         days: String(days),
         t: String(Date.now()),
       });
@@ -478,21 +550,24 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
       if (!response.ok) throw new Error("Context request failed.");
       setGameContext((await response.json()) as GameContext);
     } catch (error) {
-      if ((error as Error).name !== "AbortError") setGameContext(null);
+      if ((error as Error).name !== "AbortError") {
+        // Keep the last real values on screen. A failed refresh is a badge, not a hold state.
+        setContextError("Some read-only sources could not be refreshed. Previously loaded values remain visible.");
+      }
     } finally {
       setContextLoading(false);
     }
   }, [analyticsDays, selectedId, user.plan]);
 
-  const loadTrackingStatus = useCallback(async (signal?: AbortSignal) => {
-    if (!selectedId) {
+  const loadTrackingStatus = useCallback(async (signal?: AbortSignal, universeId = selectedId, hours = trackingSetup.rangeHours) => {
+    if (!universeId) {
       setTrackingLive(null);
       return;
     }
     try {
       const params = new URLSearchParams({
-        universeId: selectedId,
-        hours: String(trackingSetup.rangeHours),
+        universeId,
+        hours: String(hours),
       });
       const response = await fetch(`/api/tracking?${params.toString()}`, { signal, cache: "no-store" });
       if (!response.ok) throw new Error("Tracking request failed.");
@@ -511,6 +586,78 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     }
   }, [selectedId, trackingSetup.rangeHours]);
 
+  const loadThumbnail = useCallback(async (universeId = selectedId, signal?: AbortSignal) => {
+    if (!universeId) {
+      setThumbnail(null);
+      setThumbnailImageFailed(false);
+      return;
+    }
+    setThumbnailLoading(true);
+    try {
+      const params = new URLSearchParams({ universeId, t: String(Date.now()) });
+      const response = await fetch(`/api/roblox/thumbnail?${params.toString()}`, { signal, cache: "no-store" });
+      if (!response.ok) throw new Error("Thumbnail request failed.");
+      setThumbnail((await response.json()) as GameThumbnail);
+      setThumbnailImageFailed(false);
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") {
+        setThumbnail({
+          universeId,
+          available: false,
+          status: "unavailable",
+          imageUrls: [],
+          imageCount: 0,
+          source: "thumbnails/v1/games/multiget/thumbnails",
+          reason: "The thumbnail lookup failed. Retry to ask Roblox again.",
+          diagnostics: [],
+        });
+        setThumbnailImageFailed(false);
+      }
+    } finally {
+      setThumbnailLoading(false);
+    }
+  }, [selectedId]);
+
+  const syncWorkspace = useCallback(async () => {
+    setSyncing(true);
+    try {
+      const gamesData = await loadGames();
+      const targetId = gamesData?.games?.find((game) => game.universeId === selectedId)?.universeId
+        || gamesData?.games?.[0]?.universeId
+        || selectedId;
+      await Promise.all([
+        refreshContext(true, undefined, targetId),
+        loadTrackingStatus(undefined, targetId),
+        targetId ? loadThumbnail(targetId) : Promise.resolve(),
+      ]);
+      showToast("Read-only sources synced. Only values Roblox returned are shown.");
+    } finally {
+      setSyncing(false);
+    }
+  }, [loadGames, loadThumbnail, loadTrackingStatus, refreshContext, selectedId]);
+
+  async function recordCheckIn() {
+    if (!selectedId || checkingIn) return;
+    setCheckingIn(true);
+    sendTrackingEvent("manual_check_in", "Manual read-only check-in requested", games.find((game) => game.universeId === selectedId)?.name);
+    try {
+      const response = await fetch("/api/tracking/check-now", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ universeId: selectedId }),
+      });
+      const data = (await response.json()) as { ok?: boolean; error?: string; reason?: string };
+      if (!response.ok || !data.ok) throw new Error(data.error || "Check-in failed.");
+      showToast("Read-only check-in recorded from live Roblox data.");
+      await loadTrackingStatus();
+    } catch (error) {
+      sendTrackingEvent("manual_check_in_error", "Manual check-in failed", (error as Error).message);
+      showToast((error as Error).message || "Check-in failed.");
+    } finally {
+      setCheckingIn(false);
+    }
+  }
+
   useEffect(() => {
     const controller = new AbortController();
     void refreshContext(false, controller.signal);
@@ -519,13 +666,26 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   }, [refreshContext, loadTrackingStatus]);
 
   useEffect(() => {
-    if (!selectedId || (tab !== "analytics" && tab !== "tracking")) return;
+    if (!selectedId || (tab !== "analytics" && tab !== "tracking" && tab !== "thumbnail")) return;
     const timer = setInterval(() => {
       void refreshContext();
       void loadTrackingStatus();
+      if (tab === "thumbnail") void loadThumbnail();
     }, 60_000);
     return () => clearInterval(timer);
-  }, [selectedId, tab, refreshContext, loadTrackingStatus]);
+  }, [selectedId, tab, refreshContext, loadTrackingStatus, loadThumbnail]);
+
+  useEffect(() => {
+    setThumbnail(null);
+    setThumbnailImageFailed(false);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!selectedId || tab !== "thumbnail") return;
+    const controller = new AbortController();
+    void loadThumbnail(selectedId, controller.signal);
+    return () => controller.abort();
+  }, [selectedId, tab, loadThumbnail]);
 
   useEffect(() => {
     if (!selectedId || typeof EventSource === "undefined") return;
@@ -709,6 +869,11 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
     }),
     [gameContext],
   );
+  const currentThumbnailUrl = thumbnail?.thumbnailUrl
+    || firstUrl(gameContext?.thumbnails.metrics.thumbnailUrl)
+    || selectedGame?.thumbnailUrl;
+  const thumbnailStatus = thumbnail?.status ?? gameContext?.thumbnails.status ?? "unavailable";
+  const thumbnailReason = thumbnail?.reason ?? gameContext?.thumbnails.reason ?? "No thumbnail URL has been returned yet.";
   const activeDuration = Math.min(trackingSetup.days, trackingDays);
   const selectedAnalyticsDays = Math.min(analyticsDays, trackingDays);
   const partialNotice = useMemo(
@@ -848,8 +1013,8 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               </article>
               <article className="home-card">
                 <span className="home-card-label">Analytics</span>
-                <strong>{contextLoading ? "Loading…" : gameContext?.analytics.available ? "Metrics live" : "Awaiting Roblox"}</strong>
-                <small>{gameContext?.analytics.available ? `${Math.max(0, Object.keys(gameContext.analytics.metrics).length - 1)} metric(s) returned` : "Sign in to load read-only metrics"}</small>
+                <strong>{contextLoading ? "Syncing…" : gameContext && ANALYTICS_SOURCE_KEYS.some((key) => gameContext[key].available) ? "Available data" : "No data points yet"}</strong>
+                <small>{gameContext && ANALYTICS_SOURCE_KEYS.some((key) => gameContext[key].available) ? "Partial values are shown — never estimated" : "Refresh / Sync to check read-only sources"}</small>
                 <button type="button" className="home-card-action" onClick={() => setTab("analytics")}>View Analytics →</button>
               </article>
               <article className="home-card">
@@ -986,15 +1151,22 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                     ))}
                   </select>
                 </label>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={contextLoading} onClick={() => void refreshContext(true)}>
-                  {contextLoading ? "Refreshing…" : "Refresh"}
+                <button type="button" className="btn btn-secondary btn-sm" disabled={syncing || contextLoading} onClick={() => void syncWorkspace()}>
+                  {syncing || contextLoading ? "Syncing…" : "Refresh / Sync"}
                 </button>
               </div>
             </div>
 
+            {contextError && (
+              <div className="analytics-state analytics-state--warn">
+                <span className="metric-badge metric-badge--pending">Refresh issue</span>
+                <span>{contextError}</span>
+              </div>
+            )}
+
             {!gameContext?.connected && (
               <div className="analytics-banner">
-                <span>Private analytics need read-only Roblox OAuth. Public values are shown when Roblox returns them.</span>
+                <span>Private analytics need read-only Roblox OAuth. Public values below load immediately when Roblox returns them.</span>
                 <a className="btn btn-primary btn-sm" href="/login">Sign in with Roblox</a>
               </div>
             )}
@@ -1006,14 +1178,53 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               </div>
             )}
 
+            <div className="analytics-status-row" aria-label="Roblox source status">
+              {ANALYTICS_SOURCE_KEYS.map((source) => {
+                const block = gameContext?.[source] as DataBlock | undefined;
+                return (
+                  <span key={source} className={`source-pill source-pill--${block ? statusTone(block.status) : "pending"}`}>
+                    <b>{ANALYTICS_SOURCE_LABELS[source]}</b>
+                    {block ? statusLabel(block.status) : "Not loaded"}
+                  </span>
+                );
+              })}
+            </div>
+
             <div className="kpi-grid">
-              {analyticsKpis.map(({ field, picked, display }) => (
-                <article key={field.label} className={`kpi-card${picked ? " is-live" : ""}`}>
-                  <span className="kpi-label">{field.label}</span>
-                  <strong className="kpi-value">{display}</strong>
-                  <small>{picked ? picked.source.split("/")[0] : "Not returned"}</small>
-                </article>
-              ))}
+              {analyticsKpis.map(({ field, picked, display }) => {
+                const state = kpiStatus(gameContext, field, picked, contextLoading);
+                return (
+                  <article key={field.label} className={`kpi-card${picked ? " is-live" : ""}`}>
+                    <div className="kpi-card-head">
+                      <span className="kpi-label">{field.label}</span>
+                      <span className={`metric-badge metric-badge--${state.tone}`} title={state.detail}>{state.label}</span>
+                    </div>
+                    <strong className="kpi-value">{display}</strong>
+                    <small>{state.detail}</small>
+                  </article>
+                );
+              })}
+            </div>
+
+            <div className="analytics-data-head">
+              <h3>Available right now</h3>
+              <span>Only real Roblox values · no estimates · no bot data</span>
+            </div>
+            <div className="analytics-data-grid">
+              {ANALYTICS_SOURCE_KEYS.map((source) => {
+                const block = gameContext?.[source] as DataBlock | undefined;
+                const tone = block ? statusTone(block.status) : "pending";
+                return (
+                  <article key={source} className={`analytics-data-card is-${tone}`}>
+                    <div className="analytics-data-card-head">
+                      <strong>{ANALYTICS_SOURCE_LABELS[source]}</strong>
+                      <span className={`metric-badge metric-badge--${tone}`}>{block ? statusLabel(block.status) : "Not loaded"}</span>
+                    </div>
+                    <p>{metricSummary(block)}</p>
+                    {block?.reason && <small>{block.reason}</small>}
+                  </article>
+                );
+              })}
             </div>
 
             {analyticsCharts.length > 0 ? (
@@ -1021,17 +1232,17 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                 {analyticsCharts.map((chart, index) => <InlineChart key={`${chart.title}-${index}`} spec={chart} />)}
               </div>
             ) : (
-              <div className="analytics-chart-empty">No daily Roblox series returned yet — KPI cards show only values Roblox provided.</div>
+              <div className="analytics-chart-empty">No daily Roblox series returned yet — KPI cards and source cards show only values Roblox provided.</div>
             )}
 
             <details className="analytics-sources">
               <summary>Sources &amp; diagnostics</summary>
               <div className="analytics-source-list">
-                {(["metadata", "analytics", "monetization", "campaigns", "thumbnails", "thumbnailImpressions"] as const).map((source) => {
+                {ANALYTICS_SOURCE_KEYS.map((source) => {
                   const block = gameContext?.[source] as DataBlock | undefined;
                   if (!block) return null;
                   return (
-                    <span key={source} className={`source-pill source-pill--${block.status}`}>
+                    <span key={source} className={`source-pill source-pill--${statusTone(block.status)}`}>
                       <b>{source}</b> {block.status}
                       {block.httpStatus ? ` · HTTP ${block.httpStatus}` : ""}
                       {block.reason ? ` · ${block.reason}` : ""}
@@ -1091,7 +1302,11 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               <button type="button" className="btn btn-primary tracking-apply" disabled={savingSetup || !selectedId} onClick={() => void applyTrackingSetup()}>
                 {savingSetup ? "Saving…" : "Apply setup"}
               </button>
+              <button type="button" className="btn btn-secondary tracking-check-now" disabled={checkingIn || !selectedId} onClick={() => void recordCheckIn()}>
+                {checkingIn ? "Checking…" : "Check in now"}
+              </button>
             </div>
+            <p className="tracking-manual-note">Check in now records one read-only Roblox value immediately. Continuous offline tracking still needs the external scheduler below.</p>
 
             <div className={`tracking-cron-note${cronSecretConfigured ? " is-ready" : ""}`}>
               <span className="tracking-cron-dot" />
@@ -1249,19 +1464,51 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               <span className="panel-hint">Beta credits apply</span>
             </div>
 
-            {gameContext?.thumbnails.available && (
-              <div className="thumb-source">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={String(gameContext.thumbnails.metrics.thumbnailUrl ?? "")} alt={`Current Roblox thumbnail for ${selectedGame?.name ?? "the selected experience"}`} />
-                <div>
-                  <strong>Current Roblox thumbnail image</strong>
-                  <p>Image URL returned by Roblox. Impression metrics are a separate Analytics source and are only shown when Roblox returns them.</p>
-                  <small>{gameContext.thumbnailImpressions.available
-                    ? `Impressions available: ${Object.entries(gameContext.thumbnailImpressions.metrics).filter(([key]) => key !== "metricCount").map(([key, value]) => `${key}=${value}`).join(" · ")}`
-                    : `Impressions unavailable — ${gameContext.thumbnailImpressions.reason ?? "no analytics returned"}`}</small>
-                </div>
+            <div className={`thumb-current${currentThumbnailUrl && !thumbnailImageFailed ? " is-loaded" : " is-empty"}`}>
+              <div className="thumb-current-frame">
+                {currentThumbnailUrl && !thumbnailImageFailed ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    key={currentThumbnailUrl}
+                    src={currentThumbnailUrl}
+                    alt={`Current Roblox thumbnail for ${selectedGame?.name ?? "the selected experience"}`}
+                    onLoad={() => setThumbnailImageFailed(false)}
+                    onError={() => setThumbnailImageFailed(true)}
+                  />
+                ) : (
+                  <div className="thumb-current-fallback" aria-label="Roblox thumbnail unavailable">
+                    <span>Roblox thumbnail</span>
+                    <small>{thumbnailLoading ? "Loading…" : "Waiting for image URL"}</small>
+                  </div>
+                )}
               </div>
-            )}
+              <div className="thumb-current-copy">
+                <div className="thumb-current-head">
+                  <strong>Current Roblox thumbnail image</strong>
+                  <span className={`metric-badge metric-badge--${thumbnailLoading ? "loading" : statusTone(thumbnailStatus)}`}>
+                    {thumbnailLoading ? "Syncing" : statusLabel(thumbnailStatus)}
+                  </span>
+                </div>
+                <p>Live image from the read-only Roblox Thumbnails API. Shown here before any new concepts are generated.</p>
+                <small>
+                  {thumbnailImageFailed && currentThumbnailUrl
+                    ? "Roblox returned an image URL, but the browser could not load it. Retry the thumbnail sync."
+                    : thumbnailReason}
+                </small>
+                {thumbnail?.state && <small>Roblox state: {thumbnail.state} · images: {thumbnail.imageCount}</small>}
+                <small>{gameContext?.thumbnailImpressions.available
+                  ? `Impressions available: ${Object.entries(gameContext.thumbnailImpressions.metrics).filter(([key]) => key !== "metricCount").map(([key, value]) => `${key}=${value}`).join(" · ")}`
+                  : `Impressions unavailable — ${gameContext?.thumbnailImpressions.reason ?? "no analytics returned"}`}</small>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm thumb-retry"
+                  disabled={thumbnailLoading || !selectedId}
+                  onClick={() => void loadThumbnail(selectedId, undefined)}
+                >
+                  {thumbnailLoading ? "Retrying…" : "Retry thumbnail"}
+                </button>
+              </div>
+            </div>
 
             <div className="thumb-composer">
               <textarea rows={2} value={idea} onChange={(event) => setIdea(event.target.value)} placeholder="e.g. neon obstacle course with one readable hero mid-jump" aria-label="Thumbnail concept description" />

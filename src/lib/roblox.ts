@@ -13,7 +13,7 @@ import {
   type TrackingEvent,
 } from "@/lib/tracking";
 
-export type DataStatus = "ok" | "partial" | "unavailable" | "error";
+export type DataStatus = "ok" | "partial" | "pending" | "unavailable" | "error";
 
 export type SourceDiagnostic = {
   source: string;
@@ -419,6 +419,62 @@ async function fetchThumbnailImages(ids: string[]): Promise<{
   return { records, diagnostics };
 }
 
+export type GameThumbnail = {
+  universeId: string;
+  available: boolean;
+  status: DataStatus;
+  thumbnailUrl?: string;
+  imageUrls: string[];
+  imageCount: number;
+  state?: string;
+  source: string;
+  reason?: string;
+  diagnostics: SourceDiagnostic[];
+};
+
+/**
+ * Public, read-only thumbnail lookup for one experience. This is deliberately
+ * separate from private Analytics so an empty analytics window never hides the
+ * live Roblox thumbnail.
+ */
+export async function loadGameThumbnail(universeId: string): Promise<GameThumbnail> {
+  const id = cleanUniverseId(universeId);
+  const source = "thumbnails/v1/games/multiget/thumbnails";
+  if (!id) {
+    return {
+      universeId: "",
+      available: false,
+      status: "unavailable",
+      imageUrls: [],
+      imageCount: 0,
+      source,
+      reason: "Select an authorized Roblox experience first.",
+      diagnostics: [],
+    };
+  }
+
+  const result = await fetchThumbnailImages([id]);
+  const record = result.records.get(id);
+  const imageUrls = record?.urls ?? [];
+  const blocked = result.diagnostics.some((item) => item.status === "error" || item.status === "unavailable");
+  return {
+    universeId: id,
+    available: imageUrls.length > 0,
+    status: imageUrls.length ? "ok" : blocked ? "unavailable" : "pending",
+    thumbnailUrl: imageUrls[0],
+    imageUrls: imageUrls.slice(0, 5),
+    imageCount: imageUrls.length,
+    state: record?.state,
+    source,
+    reason: imageUrls.length
+      ? "Live image URL returned by Roblox Thumbnails API."
+      : blocked
+        ? "Roblox could not return a thumbnail for this experience."
+        : "No completed thumbnail image yet. Retry in a moment.",
+    diagnostics: result.diagnostics,
+  };
+}
+
 /**
  * OAuth v2.0 resource introspection. Roblox itself handles personal/group
  * selection; only universes returned here are used.
@@ -622,7 +678,7 @@ async function queryMetric(
     series,
     diagnostic: diagnostic({
       source: "analytics-query-api/v1/universes/{id}/metrics",
-      status: latest === undefined ? "partial" : "ok",
+      status: latest === undefined ? "pending" : "ok",
       endpoint: safeEndpoint(endpoint),
       httpStatus: result.status,
       message: latest === undefined
@@ -649,22 +705,27 @@ function groupBlock(args: {
   const seriesByMetric: Record<string, SeriesPoint[]> = {};
   for (const result of args.results) if (result.series.length) seriesByMetric[result.key] = result.series;
 
-  const status: DataStatus = withValues.length && failed.length
-    ? "partial"
-    : withValues.length
-      ? "ok"
-      : "unavailable";
   const isEmptyPoint = (result: MetricResult) =>
-    result.diagnostic.status === "partial" && (!result.diagnostic.httpStatus || result.diagnostic.httpStatus < 400);
+    (result.diagnostic.status === "pending" || result.diagnostic.status === "partial")
+    && (!result.diagnostic.httpStatus || result.diagnostic.httpStatus < 400);
   const empty = failed.filter(isEmptyPoint);
   const blocked = failed.filter((result) => !isEmptyPoint(result));
+  const status: DataStatus = !failed.length
+    ? "ok"
+    : withValues.length
+      ? "partial"
+      : empty.length && !blocked.length
+        ? "pending"
+        : blocked.some((result) => result.diagnostic.status === "error")
+          ? "error"
+          : "unavailable";
   const failedNames = failed.map((item) => item.metric);
   const shortList = failedNames.slice(0, 3).join(", ") + (failedNames.length > 3 ? ` +${failedNames.length - 3} more` : "");
   const detail = blocked.length
     ? blocked[0].diagnostic.message
     : "Roblox uses UTC daily buckets and reporting can lag by a day; low-traffic experiences may have no rows in a short window.";
   const reason = failed.length
-    ? `${!withValues.length ? `${args.label} returned no values` : `Partial — ${failed.length} metric(s) unavailable`} (${shortList}). ${detail}`
+    ? `${!withValues.length ? `${args.label} has no values yet` : `Partial — ${failed.length} metric(s) unavailable`} (${shortList}). ${detail}`
     : undefined;
 
   return {
@@ -1036,12 +1097,13 @@ export async function loadGameContext(args: {
     thumbRecord.urls.slice(0, 5).forEach((url, index) => { imageMetrics[`imageUrl${index + 1}`] = url; });
     imageMetrics.thumbnailState = thumbRecord.state;
   }
+  const thumbnailBlocked = thumbnailResult.diagnostics.some((item) => item.status === "error" || item.status === "unavailable");
   context.thumbnails = {
     available: Boolean(thumbRecord?.urls.length),
-    status: thumbRecord?.urls.length ? "ok" : "partial",
+    status: thumbRecord?.urls.length ? "ok" : thumbnailBlocked ? "unavailable" : "pending",
     reason: thumbRecord?.urls.length
       ? "These are image URLs only. Impression metrics are requested separately from Analytics."
-      : "No completed thumbnail image URL was returned by Roblox.",
+      : "No completed thumbnail image URL was returned by Roblox yet; retry the thumbnail sync.",
     source: "thumbnails/v1/games/multiget/thumbnails",
     diagnostics: thumbnailResult.diagnostics,
     metrics: imageMetrics,

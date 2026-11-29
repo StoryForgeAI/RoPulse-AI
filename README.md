@@ -13,14 +13,14 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 - Bento feature grid, including **Thumbnail & Icon Generate (`BETA`)** on higher tiers
 - Monthly / Annual pricing toggle — Free $0, Starter $19, Pro $49, Studio $99
 - One-step Roblox OAuth v2.0 sign-in with exact Redirect URLs; Roblox itself handles personal and group experience approval
-- Authenticated left-sidebar workspace with Dashboard, Chat, Analytics, Tracking and Thumbnail sections, collapse/desktop and mobile drawer, user context, authorized experience selector, `Refresh / Sync Games`, and Logout
+- Authenticated left-sidebar workspace with Dashboard, Chat, Analytics, Tracking and Thumbnail sections, collapse/desktop and mobile drawer, user context, authorized experience selector, `Refresh / Sync Games`, per-section `Refresh / Sync`, and Logout
 - The greeting appears only on the main Dashboard section; secondary tabs use a concise section label
 - Real read-only game context fetched server-side from the universes granted during OAuth; no manual Universe ID entry, no placeholder games and no invented metrics
   - Every source returns structured diagnostics (status, HTTP status, Roblox code, reason and next step) so `403`, `404` and missing scopes are explained exactly instead of appearing as empty data
   - **Chat** — full-height layout with a sticky composer, independently scrolling message history, jump-to-latest, selected-game starter prompts, compact working status, real markdown/structured SVG charts, and a one-click “Generate Fix Prompt for Claude / Ropilot”
-  - **Analytics** — compact KPI cards and daily SVG charts from real Roblox `seriesByMetric`; a 24h / 3 / 7 / 14 / 30-day window selector, concise partial-data explanations (UTC daily buckets, reporting lag, low traffic), and collapsed source diagnostics. Available values stay visible when another series has no points
-  - **Tracking** — select a connected experience, duration (24h / 3 / 7 / 14 / 30 days), 10 / 30 / 60-minute check interval and time range; server-side cron slots mark significant drops red and spikes green, open exact before/after details on click, and generate a tailored Claude / Ropilot fix prompt for bad drops. Daily Day 1 → Day 30 Before / After snapshots and live local activity remain available
-  - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation, with the current Roblox image URL shown separately from impression metrics returned by Analytics
+  - **Analytics** — compact KPI cards and daily SVG charts from real Roblox `seriesByMetric`; a 24h / 3 / 7 / 14 / 30-day window selector, a manual `Refresh / Sync` action, non-blocking `Returned` / `No data points` / `Unavailable` badges on each metric and source, concise partial-data explanations (UTC daily buckets, reporting lag, low traffic), and collapsed source diagnostics. Available values render immediately when another source has no points; failed refreshes keep the last real values on screen
+  - **Tracking** — select a connected experience, duration (24h / 3 / 7 / 14 / 30 days), 10 / 30 / 60-minute check interval and time range; a manual `Check in now` button records one real read-only Roblox slot instantly, while the external scheduler handles continuous check-ins. Significant drops turn red and spikes green, open exact before/after details on click, and generate a tailored Claude / Ropilot fix prompt for bad drops. Daily Day 1 → Day 30 Before / After snapshots and live local activity remain available
+  - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation, with the selected game's live Roblox thumbnail image fetched from the public Thumbnails endpoint and shown clearly before/while generating concepts, plus a clean fallback and `Retry thumbnail` action when no image URL has loaded yet. Impression metrics stay separate and only appear when Analytics returns them
 - Complete Privacy Policy and Terms of Service with legal placeholders
 
 `BETA` appears only on Thumbnail & Icon Generate. There is no site-wide BETA badge.
@@ -38,7 +38,9 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 | `/api/auth/logout` | Clears session/OAuth cookies and returns to `/login` |
 | `/api/roblox/universes` | Lists only the experiences granted in Roblox OAuth via `POST /oauth/v1/token/resources`; records the initial public-visit tracking baseline |
 | `/api/roblox/context` | Loads normalized metadata, analytics, monetization, campaigns, thumbnail images, thumbnail impressions and daily tracking with per-source diagnostics; `?days=1\|3\|7\|14\|30` selects the UTC window and `?refresh=1` bypasses the short server cache |
+| `/api/roblox/thumbnail` | Fetches the selected experience's live Roblox thumbnail image, state and source diagnostics independently of private Analytics; `?universeId=…` |
 | `/api/tracking` | Reads snapshots, interval slots, config and recent local events; records deduplicated local product events only |
+| `/api/tracking/check-now` | Browser-initiated, read-only check-in using the signed-in user's OAuth cookie; records one real interval slot immediately and never accepts client-submitted Roblox values |
 | `/api/tracking/config` | Saves per-experience duration, interval and range plus encrypted server-only OAuth tokens for offline check-ins |
 | `/api/tracking/tick` | Cron-friendly server-side check-in. `GET` or `POST` with `Authorization: Bearer <TRACKING_CRON_SECRET>`; pass `?universeId=…` or `?all=1`. Never accepts client-submitted Roblox values |
 | `/api/tracking/stream` | Server-sent events for live snapshots, interval points, config and action updates |
