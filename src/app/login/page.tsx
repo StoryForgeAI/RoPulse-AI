@@ -44,7 +44,7 @@ const permissions = [
 export default function LoginPage() {
   const [account, setAccount] = useState<"personal" | "group">("personal");
   const label = account === "group" ? "Roblox Group" : "Personal Roblox Account";
-  const mockHref = `/api/auth/roblox/callback?code=mock_code&state=demo&mock=1&account=${account}`;
+  const mockHref = `/api/auth/roblox/login?account=${account}`;
 
   return (
     <main className="login-main">
@@ -135,7 +135,7 @@ export default function LoginPage() {
               </svg>
               Continue with Roblox
             </a>
-            <p className="login-fineprint">Local demo: this simulates the OAuth redirect with a mock state and code. No data leaves your machine.</p>
+            <p className="login-fineprint">Without OAuth credentials configured, this starts a local read-only demo session. No data leaves your machine.</p>
           </div>
 
           <aside className="login-panel reveal" aria-labelledby="permissions-title">

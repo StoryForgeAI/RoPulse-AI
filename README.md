@@ -2,20 +2,25 @@
 
 RoPulse AI is a read-only Roblox analytics and growth app. It spots player drop-offs, tracks Before vs. After results daily for up to 30 days (depending on plan), and generates ready-to-copy fix prompts for Claude, Ropilot and similar tools.
 
-Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tokens + component styles). No PHP, no build step beyond `next build`, and no external UI framework.
+Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tokens + component styles). No PHP and no external UI framework.
 
-> RoPulse AI is an independent third-party tool and is not affiliated with, endorsed, sponsored, or operated by Roblox Corporation. Connections are read-only and never modify games, campaigns, thumbnails, or account settings.
+> RoPulse AI is an independent third-party tool and is not affiliated with, endorsed, sponsored, or operated by Roblox Corporation. Connections are 100% read-only and never modify games, campaigns, thumbnails, or account settings. No bot players are used.
 
 ## Features
 
-- Interactive sample leak diagnosis with Before / After preview and copyable fix prompt
+- Landing page with a single-focus sample leak diagnosis card, a copyable Claude / Ropilot fix prompt, and an up-to-30-day Before / After badge
 - Simple three-step “From leak to fix, every single day.” section
 - Bento feature grid, including **Thumbnail & Icon Generate (`BETA`)** on higher tiers
-- 3-step How It Works
 - Monthly / Annual pricing toggle — Free $0, Starter $19, Pro $49, Studio $99
-- Dedicated Roblox login page with Personal Account / Roblox Group selection and exact OAuth Redirect URLs
-- Placeholder OAuth callback route for local and Vercel testing
+- Roblox login with Personal Account / Roblox Group context selection and exact OAuth Redirect URLs
+- Authenticated dashboard with randomized greeting, universe selector, logout, and four workspaces:
+  - **Chat** — diagnosis + one-click “Generate Fix Prompt for Claude / Ropilot”, with a context selector beside Send
+  - **Analytics** — curated, verdict-driven metric cards with score and plain-English “Why it matters”
+  - **Tracking** — daily check-ins from Day 1 up to Day 30, plan-gated, with Before / After deltas
+  - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation with a demo fallback
 - Complete Privacy Policy and Terms of Service with legal placeholders
+
+`BETA` appears only on Thumbnail & Icon Generate. There is no site-wide BETA badge.
 
 ## Routes
 
@@ -23,28 +28,36 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 | --- | --- |
 | `/` | Landing page |
 | `/login` | Roblox login / account context + Redirect URL setup |
-| `/api/auth/roblox/callback` | OAuth callback scaffold (supports `?code=mock_code&state=demo&mock=1`) |
+| `/dashboard` | Authenticated workspace (tabs via `?tab=chat\|analytics\|tracking\|thumbnail`) |
+| `/analytics`, `/tracking`, `/thumbnail` | Shortcuts into the matching dashboard tab |
+| `/api/auth/roblox/login` | Starts Roblox OAuth or the local demo flow |
+| `/api/auth/roblox/callback` | Handles `code` / `state`, exchanges tokens when configured, sets a signed session |
+| `/api/auth/logout` | Clears the session cookie and returns to `/login` |
+| `/api/chat` | Server-side OpenAI chat + structured fix-prompt generation |
+| `/api/thumbnail` | Server-side OpenAI image generation with demo concept fallback |
 | `/privacy` | Privacy Policy |
 | `/tos` | Terms of Service |
 
 ## Local development
 
-Requirements: Node.js 20+ (tested on Node 24) and npm.
+Requirements: Node.js 20+ and npm.
 
 ```bash
 npm install
-cp .env.example .env.local   # optional; no secrets needed for the mock flow
+cp .env.example .env.local   # optional; no secrets needed for the demo flow
 npm run dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
 
-Test the mock OAuth flow:
+Demo flow without credentials:
 
 1. Go to `http://localhost:3000/login`
 2. Choose Personal Account or Roblox Group
 3. Click **Continue with Roblox**
-4. The callback scaffold renders a mock success page
+4. A read-only demo session is created and you land on `/dashboard`
+
+The dashboard works without any keys: chat answers, fix prompts and thumbnail concepts use deterministic demo previews. Add the variables below to enable live providers.
 
 ## Environment variables
 
@@ -52,21 +65,35 @@ See `.env.example`. Never commit real secrets.
 
 | Variable | Purpose |
 | --- | --- |
-| `ROBLOX_CLIENT_ID` | Roblox OAuth app client ID (future) |
-| `ROBLOX_CLIENT_SECRET` | Roblox OAuth app client secret (future) |
-| `ROBLOX_REDIRECT_URI` | Must exactly match the Redirect URL in Roblox app settings |
+| `ROBLOX_CLIENT_ID` | Roblox OAuth app client ID |
+| `ROBLOX_CLIENT_SECRET` | Roblox OAuth app client secret |
+| `ROBLOX_REDIRECT_URI` | Must exactly match the Redirect URL in Roblox Creator Hub app settings |
+| `ROBLOX_SCOPES` | Space-separated read-only scopes |
+| `OPENAI_API_KEY` | Server-side key for chat and image generation |
+| `OPENAI_CHAT_MODEL` | Chat model, e.g. `gpt-4o-mini` |
+| `OPENAI_IMAGE_MODEL` | Image model, e.g. `gpt-image-1` |
+| `SESSION_SECRET` | Secret used to sign the HttpOnly session cookie |
+| `APP_URL` | Public application URL used for redirects |
 | `NEXT_PUBLIC_SITE_URL` | Canonical site URL for metadata |
 
-The callback route is intentionally a scaffold. It validates the shape of `code` and `state` and accepts the local mock state (`state=demo&mock=1`). Token exchange and Roblox API calls are not implemented.
+Environment files are loaded from the project root (not from `src/`). In production, add all values in Vercel.
+
+## OAuth Redirect URLs
+
+Paste the exact URL into your Roblox Creator Hub OAuth 2.0 App settings:
+
+- Local: `http://localhost:3000/api/auth/roblox/callback`
+- Live: `https://<your-vercel-domain>/api/auth/roblox/callback`
+
+No trailing slash. Both URLs are shown with copy buttons on `/login`.
 
 ## Deploying to Vercel
 
 1. Push this repository to GitHub.
 2. Import the repository in Vercel as a Next.js project.
-3. Add environment variables from `.env.example` when you are ready to wire real OAuth.
-4. Set `NEXT_PUBLIC_SITE_URL` to your Vercel domain.
-5. In your Roblox OAuth 2.0 App settings, paste the exact Redirect URL, for example:
-   `https://your-vercel-domain.vercel.app/api/auth/roblox/callback`
+3. Add every variable from `.env.example` in Vercel.
+4. Set `APP_URL` and `NEXT_PUBLIC_SITE_URL` to your Vercel domain.
+5. Register the live Redirect URL above in Roblox Creator Hub.
 
 ## Before production
 

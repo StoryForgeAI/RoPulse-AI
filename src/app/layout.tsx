@@ -8,6 +8,7 @@ import { ToastHost } from "@/components/ToastHost";
 import { APP_DESCRIPTION } from "@/lib/site";
 import "./globals.css";
 import "./pages.css";
+import "./dashboard.css";
 
 const jakarta = Plus_Jakarta_Sans({
   subsets: ["latin"],
