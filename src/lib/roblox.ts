@@ -1,22 +1,47 @@
 /**
  * Read-only Roblox data adapter.
- * Every endpoint is a GET/POST that never writes to Roblox. When an endpoint is
- * unavailable, the block is explicitly marked unavailable — no placeholder data.
+ *
+ * Every call below is a GET or a read-only analytics query. Errors are returned
+ * as structured diagnostics so Analytics and Chat can explain the exact reason
+ * instead of silently showing an empty state or inventing data.
  */
+import { createHash } from "node:crypto";
+import { recordDailySnapshot, readTrackingSnapshots } from "@/lib/tracking";
+
+export type DataStatus = "ok" | "partial" | "unavailable" | "error";
+
+export type SourceDiagnostic = {
+  source: string;
+  status: DataStatus;
+  endpoint?: string;
+  httpStatus?: number;
+  code?: string | number;
+  message: string;
+  hint?: string;
+  requiredScope?: string;
+};
+
+export type SeriesPoint = { label: string; value: number };
+
+export type DataBlock = {
+  available: boolean;
+  status: DataStatus;
+  reason?: string;
+  source?: string;
+  endpoint?: string;
+  httpStatus?: number;
+  diagnostics: SourceDiagnostic[];
+  metrics: Record<string, string | number | boolean>;
+  series: SeriesPoint[];
+  seriesByMetric?: Record<string, SeriesPoint[]>;
+};
+
 export type Game = {
   universeId: string;
   name: string;
   rootPlaceId?: string;
   ownerType?: string;
   thumbnailUrl?: string;
-};
-
-export type DataBlock = {
-  available: boolean;
-  reason?: string;
-  source?: string;
-  metrics: Record<string, string | number>;
-  series: Array<{ label: string; value: number }>;
 };
 
 export type GameContext = {
@@ -28,17 +53,190 @@ export type GameContext = {
   monetization: DataBlock;
   campaigns: DataBlock;
   thumbnails: DataBlock;
+  thumbnailImpressions: DataBlock;
   tracking: DataBlock;
   trackingDays: number;
+  fetchedAt: string;
 };
 
-type JsonResult = { ok: boolean; status: number; data?: unknown };
+type JsonResult = {
+  ok: boolean;
+  status: number;
+  data?: unknown;
+  error?: RobloxErrorInfo;
+};
 
-function unavailable(reason: string): DataBlock {
-  return { available: false, reason, metrics: {}, series: [] };
+type RobloxErrorInfo = { code?: string | number; message: string };
+
+type GameDetails = {
+  universeId: string;
+  name: string;
+  rootPlaceId: string;
+  ownerType: string;
+  ownerName: string;
+  visits?: number;
+  playing?: number;
+  favoritedCount?: number;
+};
+
+type ThumbnailRecord = { urls: string[]; state: string };
+
+type MetricQuery = {
+  key: string;
+  metric: string;
+  group: "analytics" | "monetization" | "thumbnails" | "campaigns";
+};
+
+type MetricResult = {
+  key: string;
+  metric: string;
+  latest?: number;
+  series: SeriesPoint[];
+  diagnostic: SourceDiagnostic;
+};
+
+const ANALYTICS_BASE = "https://apis.roblox.com/analytics-query-api";
+const CONTEXT_CACHE_MS = 45_000;
+
+const METRIC_QUERIES: MetricQuery[] = [
+  { key: "dailyActiveUsers", metric: "DailyActiveUsers", group: "analytics" },
+  { key: "visits", metric: "Visits", group: "analytics" },
+  { key: "averagePlayTimeMinutesPerDAU", metric: "AveragePlayTimeMinutesPerDAU", group: "analytics" },
+  { key: "averageSessionLengthMinutes", metric: "AverageSessionLengthMinutes", group: "analytics" },
+  { key: "forwardD1Retention", metric: "ForwardD1Retention", group: "analytics" },
+  { key: "forwardD7Retention", metric: "ForwardD7Retention", group: "analytics" },
+  { key: "rfyPlayThroughRate", metric: "RFYPlayThroughRate", group: "analytics" },
+  { key: "rfyDuration0To60", metric: "RFYDuration0To60", group: "analytics" },
+  { key: "uniqueUsersWithImpressions", metric: "UniqueUsersWithImpressions", group: "analytics" },
+  { key: "uniqueUsersWithClicks", metric: "UniqueUsersWithClicks", group: "analytics" },
+  { key: "impressionCVR", metric: "ImpressionCVR", group: "analytics" },
+  { key: "clickCVR", metric: "ClickCVR", group: "analytics" },
+  { key: "dailyRevenue", metric: "DailyRevenue", group: "monetization" },
+  { key: "averageRevenuePerUser", metric: "AverageRevenuePerUser", group: "monetization" },
+  { key: "payingUsers", metric: "PayingUsers", group: "monetization" },
+  { key: "thumbnailImpressions", metric: "ThumbnailImpressions", group: "thumbnails" },
+  { key: "thumbnailQualifiedPTR", metric: "ThumbnailQualifiedPTR", group: "thumbnails" },
+  { key: "adPublisherImpressions", metric: "AdsPublisherReportingTotalImpressions", group: "campaigns" },
+];
+
+type CachedContext = { expiresAt: number; context: GameContext };
+const contextCache = new Map<string, CachedContext>();
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asNumber(value: unknown): number | undefined {
+  const number = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+  return Number.isFinite(number) ? number : undefined;
+}
+
+function cleanUniverseId(value: string): string {
+  return value.replace(/\D/g, "").slice(0, 20);
+}
+
+function safeEndpoint(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return url.slice(0, 120);
+  }
+}
+
+function logDiagnostic(diagnostic: SourceDiagnostic): void {
+  if (process.env.NODE_ENV === "test") return;
+  const parts = [
+    `[roblox:${diagnostic.source}]`,
+    diagnostic.status,
+    diagnostic.httpStatus ? `HTTP ${diagnostic.httpStatus}` : "",
+    diagnostic.code ? `code ${diagnostic.code}` : "",
+    diagnostic.message,
+    diagnostic.hint ? `Hint: ${diagnostic.hint}` : "",
+  ].filter(Boolean);
+  console.warn(parts.join(" "));
+}
+
+function diagnostic(args: Omit<SourceDiagnostic, "endpoint"> & { endpoint?: string }): SourceDiagnostic {
+  const result: SourceDiagnostic = { ...args };
+  if (result.status !== "ok") logDiagnostic(result);
+  return result;
+}
+
+function unavailable(
+  reason: string,
+  source?: string,
+  extra?: Partial<DataBlock>,
+): DataBlock {
+  return {
+    available: false,
+    status: "unavailable",
+    reason,
+    source,
+    diagnostics: [],
+    metrics: {},
+    series: [],
+    ...extra,
+  };
+}
+
+function errorInfo(data: unknown, status: number): RobloxErrorInfo {
+  const root = asRecord(data);
+  const nested = asRecord(root.error);
+  const firstError = Array.isArray(root.errors) ? asRecord(root.errors[0]) : {};
+  const code = root.code ?? nested.code ?? firstError.code ?? root.errorCode;
+  const message =
+    root.message ??
+    nested.message ??
+    firstError.message ??
+    root.error ??
+    `Roblox returned HTTP ${status}.`;
+  return {
+    code: typeof code === "string" || typeof code === "number" ? code : undefined,
+    message: typeof message === "string" ? message : JSON.stringify(message).slice(0, 200),
+  };
+}
+
+function tokenScopes(token?: string): string[] {
+  if (!token) return [];
+  const payload = token.split(".")[1];
+  if (!payload) return [];
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+      scope?: string;
+      scp?: string | string[];
+    };
+    const raw = [decoded.scope, decoded.scp].filter(Boolean).flatMap((value) =>
+      typeof value === "string" ? value.split(/\s+/) : Array.isArray(value) ? value : [],
+    );
+    return raw.map((scope) => String(scope).trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function statusHint(status: number, requiredScope?: string, token?: string): string {
+  if (status === 401) return "The Roblox token is expired or invalid. Reconnect with Roblox.";
+  if (status === 403) {
+    const scopes = tokenScopes(token);
+    if (requiredScope && scopes.length && !scopes.some((scope) => scope.toLowerCase() === requiredScope.toLowerCase())) {
+      return `The OAuth token does not include ${requiredScope}. Reconnect and approve that access on Roblox.`;
+    }
+    return requiredScope
+      ? `Roblox denied ${requiredScope} for this experience or account. Confirm the experience was approved and the account can view this data.`
+      : "Roblox denied access for this account or experience.";
+  }
+  if (status === 404) return "Roblox does not expose this resource to the current token. Verify the approved experience and endpoint access.";
+  if (status === 400) return "Roblox rejected the request. Check the metric, granularity and query window.";
+  if (status === 429) return "Roblox rate limit reached. Retry shortly.";
+  if (status >= 500) return "Roblox is temporarily unavailable. Retry shortly.";
+  return "No data was returned by Roblox.";
 }
 
 async function getJson(url: string, token?: string, init?: RequestInit): Promise<JsonResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const response = await fetch(url, {
       ...init,
@@ -48,60 +246,29 @@ async function getJson(url: string, token?: string, init?: RequestInit): Promise
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(init?.headers ?? {}),
       },
+      signal: controller.signal,
       cache: "no-store",
     });
-    if (!response.ok) return { ok: false, status: response.status };
-    return { ok: true, status: response.status, data: await response.json() };
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      data = undefined;
+    }
+    if (!response.ok) return { ok: false, status: response.status, data, error: errorInfo(data, response.status) };
+    if (data === undefined) {
+      return {
+        ok: false,
+        status: response.status,
+        error: { message: `Roblox returned an unreadable response from ${safeEndpoint(url)}.` },
+      };
+    }
+    return { ok: true, status: response.status, data };
   } catch {
-    return { ok: false, status: 0 };
+    return { ok: false, status: 0, error: { message: `Could not reach ${safeEndpoint(url)}.` } };
+  } finally {
+    clearTimeout(timer);
   }
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function collectMetrics(value: unknown): Record<string, string | number> {
-  const root = asRecord(value);
-  const metrics: Record<string, string | number> = {};
-  for (const [key, item] of Object.entries(root)) {
-    if (typeof item === "number" || typeof item === "string") metrics[key] = item;
-  }
-  const nested = root.data ?? root.metrics ?? root.results;
-  if (nested && nested !== value) Object.assign(metrics, collectMetrics(nested));
-  return metrics;
-}
-
-function collectSeries(value: unknown): Array<{ label: string; value: number }> {
-  const root = asRecord(value);
-  const candidates = root.series ?? root.timeSeries ?? root.data ?? root.results ?? root.dataPoints;
-  if (!Array.isArray(candidates)) return [];
-  const series: Array<{ label: string; value: number }> = [];
-  for (const raw of candidates) {
-    const item = asRecord(raw);
-    const label = String(item.date ?? item.label ?? item.day ?? item.name ?? `D${series.length + 1}`);
-    const value = Number(item.value ?? item.count ?? item.impressions ?? item.players ?? item.ctr);
-    if (Number.isFinite(value)) series.push({ label, value });
-  }
-  return series;
-}
-
-async function fetchThumbnails(ids: string[]): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  if (!ids.length) return map;
-  const url = `https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${ids.slice(0, 20).join(",")}&size=480x270&format=Png&isCircular=false`;
-  const result = await getJson(url);
-  const root = asRecord(result.data);
-  const items = Array.isArray(root.data) ? root.data : [];
-  for (const raw of items) {
-    const item = asRecord(raw);
-    const id = String(item.targetId ?? "");
-    const imageUrl = typeof item.imageUrl === "string" ? item.imageUrl : "";
-    if (id && imageUrl) map.set(id, imageUrl);
-  }
-  return map;
 }
 
 function chunkIds(ids: string[], size: number): string[][] {
@@ -110,51 +277,193 @@ function chunkIds(ids: string[], size: number): string[][] {
   return chunks;
 }
 
-/** Public, read-only game metadata. Never used to discover which games are authorized. */
-async function fetchGameDetails(ids: string[]): Promise<Map<string, { name: string; rootPlaceId: string }>> {
-  const details = new Map<string, { name: string; rootPlaceId: string }>();
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  async function run(): Promise<void> {
+    while (true) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => run()));
+  return results;
+}
+
+function diagnosticFromResult(args: {
+  source: string;
+  endpoint: string;
+  result: JsonResult;
+  status?: DataStatus;
+  message?: string;
+  hint?: string;
+  requiredScope?: string;
+}): SourceDiagnostic {
+  const { source, endpoint, result, requiredScope } = args;
+  const status = args.status ?? (result.ok ? "ok" : result.status === 0 ? "error" : "unavailable");
+  return diagnostic({
+    source,
+    status,
+    endpoint,
+    httpStatus: result.status || undefined,
+    code: result.error?.code,
+    message: args.message ?? result.error?.message ?? "Roblox returned no data.",
+    hint: args.hint ?? (result.ok ? undefined : statusHint(result.status, requiredScope)),
+    requiredScope,
+  });
+}
+
+/** Public, read-only game metadata. Never used to discover authorized games. */
+async function fetchGameDetails(ids: string[]): Promise<{
+  records: Map<string, GameDetails>;
+  diagnostics: SourceDiagnostic[];
+}> {
+  const records = new Map<string, GameDetails>();
+  const diagnostics: SourceDiagnostic[] = [];
+  const source = "games/v1/games";
+
   for (const group of chunkIds(ids, 50)) {
-    const result = await getJson(`https://games.roblox.com/v1/games?universeIds=${group.join(",")}`);
+    const allowed = new Set(group);
+    const endpoint = `https://games.roblox.com/v1/games?universeIds=${group.join(",")}`;
+    const result = await getJson(endpoint);
+    if (!result.ok) {
+      diagnostics.push(diagnosticFromResult({ source, endpoint: safeEndpoint(endpoint), result }));
+      continue;
+    }
     const rows = Array.isArray(asRecord(result.data).data) ? (asRecord(result.data).data as unknown[]) : [];
     for (const raw of rows) {
       const item = asRecord(raw);
-      const universeId = String(item.id ?? item.universeId ?? "").replace(/\D/g, "");
-      if (!universeId) continue;
-      details.set(universeId, {
-        name: String(item.name ?? ""),
-        rootPlaceId: String(asRecord(item.rootPlace).id ?? item.rootPlaceId ?? ""),
+      const universeId = cleanUniverseId(String(item.id ?? item.universeId ?? ""));
+      const name = String(item.name ?? "");
+      if (!universeId || universeId === "0" || !allowed.has(universeId) || !name || /\[TITLE UNAVAILABLE\]/i.test(name)) continue;
+      const creator = asRecord(item.creator);
+      records.set(universeId, {
+        universeId,
+        name,
+        rootPlaceId: cleanUniverseId(String(item.rootPlaceId ?? asRecord(item.rootPlace).id ?? "")),
+        ownerType: String(creator.type ?? ""),
+        ownerName: String(creator.name ?? ""),
+        visits: asNumber(item.visits),
+        playing: asNumber(item.playing),
+        favoritedCount: asNumber(item.favoritedCount),
       });
     }
+    const matched = group.filter((id) => records.has(id)).length;
+    diagnostics.push(diagnostic({
+      source,
+      status: matched ? "ok" : "partial",
+      endpoint: safeEndpoint(endpoint),
+      httpStatus: result.status,
+      message: matched
+        ? `${matched} public game record(s) returned for the requested universe(s).`
+        : "Public games endpoint returned no valid record for the requested universe(s).",
+      hint: matched ? undefined : "The universe may not be public yet; OAuth authorization still controls access.",
+    }));
   }
-  return details;
+  return { records, diagnostics };
+}
+
+/** Public thumbnail image URLs. This endpoint does not return impression metrics. */
+async function fetchThumbnailImages(ids: string[]): Promise<{
+  records: Map<string, ThumbnailRecord>;
+  diagnostics: SourceDiagnostic[];
+}> {
+  const records = new Map<string, ThumbnailRecord>();
+  const diagnostics: SourceDiagnostic[] = [];
+  const source = "thumbnails/v1/games/multiget/thumbnails";
+
+  for (const group of chunkIds(ids, 20)) {
+    const allowed = new Set(group);
+    const endpoint = `https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${group.join(",")}&size=480x270&format=Png&isCircular=false`;
+    const result = await getJson(endpoint);
+    if (!result.ok) {
+      diagnostics.push(diagnosticFromResult({ source, endpoint: safeEndpoint(endpoint), result }));
+      continue;
+    }
+    const rows = Array.isArray(asRecord(result.data).data) ? (asRecord(result.data).data as unknown[]) : [];
+    rows.forEach((raw, index) => {
+      const item = asRecord(raw);
+      const reportedId = cleanUniverseId(String(item.universeId ?? ""));
+      const universeId = reportedId && allowed.has(reportedId) ? reportedId : group[index] ?? "";
+      if (!universeId || !allowed.has(universeId)) return;
+      const nested = Array.isArray(item.thumbnails) ? (item.thumbnails as unknown[]) : [];
+      const urls = nested
+        .map((entry) => String(asRecord(entry).imageUrl ?? ""))
+        .filter((url) => url.startsWith("https://"));
+      const direct = String(item.imageUrl ?? "");
+      if (direct.startsWith("https://") && !urls.includes(direct)) urls.push(direct);
+      if (urls.length) records.set(universeId, { urls, state: String(item.state ?? "Completed") });
+    });
+    diagnostics.push(diagnostic({
+      source,
+      status: records.size ? "ok" : "partial",
+      endpoint: safeEndpoint(endpoint),
+      httpStatus: result.status,
+      message: `${rows.length} thumbnail record(s), ${records.size} with image URLs.`,
+      hint: records.size ? "Image URLs only; impressions come from the Analytics Query API." : "No completed thumbnail image was returned.",
+    }));
+  }
+  return { records, diagnostics };
 }
 
 /**
- * Roblox OAuth v2.0 resource introspection. The user selects personal or group
- * experiences on Roblox's authorization screen; this endpoint tells us exactly
- * which universes were granted. No owner type or ID is guessed locally.
+ * OAuth v2.0 resource introspection. Roblox itself handles personal/group
+ * selection; only universes returned here are used.
  */
 async function fetchAuthorizedUniverses(
   token: string,
   clientId?: string,
   clientSecret?: string,
-): Promise<{ ok: boolean; status: number; ids: string[]; owners: Map<string, string> }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  ids: string[];
+  owners: Map<string, string>;
+  diagnostics: SourceDiagnostic[];
+}> {
   const owners = new Map<string, string>();
-  if (!clientId || !clientSecret) return { ok: false, status: 0, ids: [], owners };
+  const diagnostics: SourceDiagnostic[] = [];
+  if (!clientId || !clientSecret) {
+    const item = diagnostic({
+      source: "oauth/v1/token/resources",
+      status: "error",
+      message: "Roblox OAuth app credentials are missing on the server.",
+      hint: "Configure ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET, then reconnect with Roblox.",
+    });
+    return { ok: false, status: 0, ids: [], owners, diagnostics: [item] };
+  }
 
-  const result = await getJson("https://apis.roblox.com/oauth/v1/token/resources", undefined, {
+  const endpoint = "https://apis.roblox.com/oauth/v1/token/resources";
+  const result = await getJson(endpoint, undefined, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ token, client_id: clientId, client_secret: clientSecret }).toString(),
   });
-  if (!result.ok) return { ok: false, status: result.status, ids: [], owners };
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      ids: [],
+      owners,
+      diagnostics: [diagnosticFromResult({
+        source: "oauth/v1/token/resources",
+        endpoint: safeEndpoint(endpoint),
+        result,
+        hint: "Reconnect with Roblox and approve the experiences you want RoPulse AI to read.",
+      })],
+    };
+  }
 
   const infos = Array.isArray(asRecord(result.data).resource_infos)
     ? (asRecord(result.data).resource_infos as unknown[])
     : [];
   const ids: string[] = [];
   const seen = new Set<string>();
-
   for (const raw of infos) {
     const info = asRecord(raw);
     const ownerType = String(asRecord(info.owner).type ?? "");
@@ -162,24 +471,377 @@ async function fetchAuthorizedUniverses(
     const universe = asRecord(resources.universe);
     const values = Array.isArray(universe.ids) ? universe.ids : [];
     for (const value of values) {
-      const universeId = String(value).replace(/\D/g, "").slice(0, 20);
+      const universeId = cleanUniverseId(String(value));
       if (!universeId || seen.has(universeId)) continue;
       seen.add(universeId);
       ids.push(universeId);
       if (ownerType) owners.set(universeId, ownerType);
     }
   }
+  diagnostics.push(diagnostic({
+    source: "oauth/v1/token/resources",
+    status: ids.length ? "ok" : "partial",
+    endpoint: safeEndpoint(endpoint),
+    httpStatus: result.status,
+    message: ids.length ? `${ids.length} authorized universe ID(s) returned.` : "Roblox returned no universe grants.",
+    hint: ids.length ? undefined : "Reconnect and approve at least one experience in the Roblox authorization screen.",
+  }));
+  return { ok: true, status: result.status, ids, owners, diagnostics };
+}
 
-  return { ok: true, status: result.status, ids, owners };
+function queryWindow(days: number): { startTime: string; endTime: string } {
+  const end = new Date();
+  end.setUTCHours(0, 0, 0, 0);
+  const start = new Date(end.getTime() - days * 86_400_000);
+  return { startTime: start.toISOString(), endTime: end.toISOString() };
+}
+
+function extractMetricSeries(data: unknown): SeriesPoint[] {
+  const values = Array.isArray(asRecord(data).values) ? (asRecord(data).values as unknown[]) : [];
+  const seriesRows = values.filter((row) => Array.isArray(asRecord(row).dataPoints));
+  const chosen = seriesRows.find((row) => {
+    const breakdowns = asRecord(row).breakdowns;
+    return Array.isArray(breakdowns) && breakdowns.length === 0;
+  }) ?? seriesRows[0];
+  if (!chosen) return [];
+  const points = (asRecord(chosen).dataPoints as unknown[]).map((raw) => {
+    const point = asRecord(raw);
+    return {
+      label: String(point.time ?? "").slice(0, 10),
+      value: asNumber(point.value) ?? NaN,
+    };
+  });
+  return points
+    .filter((point) => point.label && Number.isFinite(point.value))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+function pollUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const clean = path.replace(/^\//, "");
+  if (clean.startsWith("analytics-query-api/")) return `https://apis.roblox.com/${clean}`;
+  return `${ANALYTICS_BASE}/${clean}`;
+}
+
+async function queryMetric(
+  universeId: string,
+  token: string,
+  query: MetricQuery,
+  window: { startTime: string; endTime: string },
+): Promise<MetricResult> {
+  const endpoint = `${ANALYTICS_BASE}/v1/universes/${universeId}/metrics`;
+  const result = await getJson(endpoint, token, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      metric: query.metric,
+      granularity: "OneDay",
+      startTime: window.startTime,
+      endTime: window.endTime,
+    }),
+  });
+
+  let payload = asRecord(result.data);
+  if (!result.ok) {
+    return {
+      key: query.key,
+      metric: query.metric,
+      series: [],
+      diagnostic: diagnosticFromResult({
+        source: "analytics-query-api/v1/universes/{id}/metrics",
+        endpoint: safeEndpoint(endpoint),
+        result,
+        requiredScope: "universe.analytics:read",
+      }),
+    };
+  }
+
+  let polls = 0;
+  while (payload.done === false && polls < 5) {
+    const path = String(payload.path ?? "");
+    if (!path) break;
+    polls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const poll = await getJson(pollUrl(path), token);
+    payload = asRecord(poll.data);
+    if (!poll.ok) {
+      return {
+        key: query.key,
+        metric: query.metric,
+        series: [],
+        diagnostic: diagnosticFromResult({
+          source: "analytics-query-api/v1/operations/metrics/{operationId}",
+          endpoint: safeEndpoint(pollUrl(path)),
+          result: poll,
+          requiredScope: "universe.analytics:read",
+        }),
+      };
+    }
+  }
+
+  const operationError = asRecord(payload.error);
+  if (operationError.message || (payload.done === false && polls >= 5)) {
+    const message = String(operationError.message ?? "Analytics query was still processing after polling.");
+    return {
+      key: query.key,
+      metric: query.metric,
+      series: [],
+      diagnostic: diagnostic({
+        source: "analytics-query-api/v1/operations/metrics/{operationId}",
+        status: "unavailable",
+        endpoint: safeEndpoint(endpoint),
+        httpStatus: result.status,
+        code: asNumber(operationError.code),
+        message,
+        hint: statusHint(result.status, "universe.analytics:read", token),
+        requiredScope: "universe.analytics:read",
+      }),
+    };
+  }
+
+  const series = extractMetricSeries(payload);
+  const latest = series.length ? series[series.length - 1].value : undefined;
+  return {
+    key: query.key,
+    metric: query.metric,
+    latest,
+    series,
+    diagnostic: diagnostic({
+      source: "analytics-query-api/v1/universes/{id}/metrics",
+      status: latest === undefined ? "partial" : "ok",
+      endpoint: safeEndpoint(endpoint),
+      httpStatus: result.status,
+      message: latest === undefined
+        ? `${query.metric} returned no data points for this window.`
+        : `${query.metric} returned ${series.length} daily point(s).`,
+      requiredScope: "universe.analytics:read",
+    }),
+  };
+}
+
+function groupBlock(args: {
+  label: string;
+  source: string;
+  results: MetricResult[];
+}): DataBlock {
+  const withValues = args.results.filter((result) => result.latest !== undefined);
+  const failed = args.results.filter((result) => result.latest === undefined);
+  const metrics: Record<string, string | number | boolean> = { metricCount: withValues.length };
+  for (const result of withValues) metrics[result.key] = result.latest as number;
+
+  const seriesByMetric: Record<string, SeriesPoint[]> = {};
+  for (const result of args.results) if (result.series.length) seriesByMetric[result.key] = result.series;
+
+  const status: DataStatus = withValues.length && failed.length
+    ? "partial"
+    : withValues.length
+      ? "ok"
+      : "unavailable";
+  const reason = !withValues.length
+    ? `${args.label} unavailable — ${failed.map((item) => item.diagnostic.message).join(" · ")}`
+    : failed.length
+      ? `Partial data — unavailable: ${failed.map((item) => `${item.metric} (${item.diagnostic.message})`).join(" · ")}.`
+      : undefined;
+
+  return {
+    available: withValues.length > 0,
+    status,
+    reason,
+    source: args.source,
+    diagnostics: args.results.map((result) => result.diagnostic),
+    metrics,
+    series: withValues[0]?.series ?? [],
+    seriesByMetric,
+  };
+}
+
+async function fetchCampaigns(universeId: string, token: string): Promise<DataBlock> {
+  const endpoint = `https://apis.roblox.com/ads-management/v1/campaigns?targetUniverseIds=${universeId}&maxPageSize=50`;
+  const result = await getJson(endpoint, token);
+  const baseDiagnostic = diagnosticFromResult({
+    source: "ads-management/v1/campaigns",
+    endpoint: safeEndpoint(endpoint),
+    result,
+    requiredScope: "ad.campaign:read",
+  });
+
+  if (!result.ok) {
+    return unavailable("Ad campaign data unavailable. " + baseDiagnostic.message, "ads-management/v1/campaigns", {
+      status: "error",
+      httpStatus: result.status,
+      diagnostics: [baseDiagnostic],
+    });
+  }
+
+  const rows = Array.isArray(asRecord(result.data).campaigns) ? (asRecord(result.data).campaigns as unknown[]) : [];
+  const metrics: Record<string, string | number | boolean> = {
+    campaignCount: rows.length,
+    activeCampaigns: 0,
+    servingCampaigns: 0,
+  };
+  const summaries: string[] = [];
+  for (const raw of rows) {
+    const item = asRecord(raw);
+    const status = String(item.status ?? "");
+    const delivery = String(item.deliveryStatus ?? "");
+    if (status === "ACTIVE") metrics.activeCampaigns = Number(metrics.activeCampaigns) + 1;
+    if (delivery === "SERVING") metrics.servingCampaigns = Number(metrics.servingCampaigns) + 1;
+    if (summaries.length < 5) {
+      summaries.push(`${String(item.name ?? "Campaign")} (${delivery || status || "unknown"})`);
+    }
+  }
+  if (summaries.length) metrics.campaignSummary = summaries.join(", ");
+
+  return {
+    available: true,
+    status: "ok",
+    source: "ads-management/v1/campaigns",
+    endpoint: safeEndpoint(endpoint),
+    diagnostics: [diagnostic({
+      source: "ads-management/v1/campaigns",
+      status: "ok",
+      endpoint: safeEndpoint(endpoint),
+      httpStatus: result.status,
+      message: `${rows.length} campaign(s) returned. Only status and budget fields are read.`,
+    })],
+    metrics,
+    series: [],
+  };
+}
+
+async function fetchCatalogCounts(universeId: string, token: string): Promise<{
+  metrics: Record<string, string | number | boolean>;
+  diagnostics: SourceDiagnostic[];
+}> {
+  const targets = [
+    {
+      source: "developer-products/v2/.../developer-products/creator",
+      url: `https://apis.roblox.com/developer-products/v2/universes/${universeId}/developer-products/creator?pageSize=50`,
+      countKey: "developerProductCount",
+      saleKey: "developerProductsForSale",
+      arrayKey: "developerProducts",
+      scope: "developer-product:read",
+    },
+    {
+      source: "game-passes/v1/.../game-passes/creator",
+      url: `https://apis.roblox.com/game-passes/v1/universes/${universeId}/game-passes/creator?pageSize=50`,
+      countKey: "gamePassCount",
+      saleKey: "gamePassesForSale",
+      arrayKey: "gamePasses",
+      scope: "game-pass:read",
+    },
+  ] as const;
+
+  const results = await Promise.all(targets.map((target) => getJson(target.url, token)));
+  const metrics: Record<string, string | number | boolean> = {};
+  const diagnostics: SourceDiagnostic[] = [];
+
+  results.forEach((result, index) => {
+    const target = targets[index];
+    const base = diagnosticFromResult({
+      source: target.source,
+      endpoint: safeEndpoint(target.url),
+      result,
+      requiredScope: target.scope,
+    });
+    diagnostics.push(base);
+    if (!result.ok) {
+      metrics[target.countKey] = "unavailable";
+      return;
+    }
+    const root = asRecord(result.data);
+    const rows = Array.isArray(root[target.arrayKey])
+      ? (root[target.arrayKey] as unknown[])
+      : Array.isArray(root.data) ? (root.data as unknown[]) : [];
+    metrics[target.countKey] = rows.length;
+    metrics[target.saleKey] = rows.filter((row) => asRecord(row).isForSale === true).length;
+  });
+
+  return { metrics, diagnostics };
+}
+
+async function trackingBlock(args: {
+  universeId: string;
+  days: number;
+  metricResults: MetricResult[];
+  publicDetails?: GameDetails;
+}): Promise<DataBlock> {
+  const dau = args.metricResults.find((result) => result.key === "dailyActiveUsers" && result.latest !== undefined);
+  const sourceValue = dau?.latest ?? args.publicDetails?.visits;
+  const snapshot = sourceValue === undefined
+    ? null
+    : await recordDailySnapshot({
+        universeId: args.universeId,
+        value: sourceValue,
+        metricKey: dau ? "DailyActiveUsers" : "visits",
+        metricLabel: dau ? "Daily active users" : "Public lifetime visits",
+        source: dau ? "analytics-query-api DailyActiveUsers" : "games.roblox.com visits",
+        priority: dau ? 2 : 1,
+      });
+
+  const stored = await readTrackingSnapshots(args.universeId, args.days);
+  const snapshots = stored.snapshots;
+  if (!snapshots.length) {
+    return unavailable(
+      snapshot
+        ? "No daily tracking snapshots were recorded because Roblox returned no usable baseline value."
+        : "No daily tracking snapshots have been recorded for this experience.",
+      "daily-tracking-snapshots",
+      { status: sourceValue === undefined ? "unavailable" : "error" },
+    );
+  }
+
+  const first = snapshots[0];
+  const last = snapshots[snapshots.length - 1];
+  const delta = last.value - first.value;
+  const deltaPercent = first.value === 0 ? "n/a" : `${((delta / first.value) * 100).toFixed(1)}%`;
+  const diagnostics: SourceDiagnostic[] = [diagnostic({
+    source: "daily-tracking-snapshots",
+    status: "ok",
+    message: `Day 1 baseline recorded from ${first.metricLabel} via ${first.source}.`,
+    hint: stored.warning ?? "One real snapshot is recorded per UTC day; a higher-priority analytics value replaces a public baseline.",
+  })];
+
+  return {
+    available: true,
+    status: stored.persisted ? "ok" : "partial",
+    source: "daily-tracking-snapshots",
+    reason: stored.warning,
+    diagnostics,
+    metrics: {
+      before: first.value,
+      after: last.value,
+      delta,
+      deltaPercent,
+      snapshots: snapshots.length,
+      metric: last.metricLabel,
+      baselineDate: first.date,
+      latestDate: last.date,
+      persistence: stored.persisted ? "saved server-side" : "memory only",
+    },
+    series: snapshots.map((item) => ({ label: `D${item.day}`, value: item.value })),
+  };
+}
+
+function cacheKey(universeId: string, days: number, token?: string): string {
+  const fingerprint = token
+    ? createHash("sha256").update(token).digest("base64url").slice(0, 12)
+    : "none";
+  return `${universeId}:${days}:${fingerprint}`;
 }
 
 export async function listUniverses(args: {
   token?: string;
   clientId?: string;
   clientSecret?: string;
-}): Promise<{ connected: boolean; games: Game[]; message: string; source: string }> {
+}): Promise<{
+  connected: boolean;
+  games: Game[];
+  message: string;
+  source: string;
+  diagnostics?: SourceDiagnostic[];
+}> {
   const { token, clientId, clientSecret } = args;
-
   if (!token) {
     return {
       connected: false,
@@ -194,39 +856,55 @@ export async function listUniverses(args: {
     return {
       connected: true,
       games: [],
-      message: authorized.status
-        ? `Roblox could not return authorized experiences (status ${authorized.status}). Reconnect with Roblox and grant experience access again.`
-        : "Roblox OAuth app credentials are missing on the server. Reconnect after configuring ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET.",
+      message: authorized.diagnostics[0]?.message ?? "Roblox could not return authorized experiences.",
       source: "oauth-resources-error",
+      diagnostics: authorized.diagnostics,
     };
   }
-
   if (!authorized.ids.length) {
     return {
       connected: true,
       games: [],
-      message: "Roblox returned no experience access. Reconnect with Roblox and approve at least one personal or group experience on the authorization screen.",
+      message: "Roblox returned no experience access. Reconnect and approve at least one personal or group experience on the authorization screen.",
       source: "oauth-resources",
+      diagnostics: authorized.diagnostics,
     };
   }
 
-  const [details, thumbnails] = await Promise.all([
+  const [detailsResult, thumbnailResult] = await Promise.all([
     fetchGameDetails(authorized.ids),
-    fetchThumbnails(authorized.ids),
+    fetchThumbnailImages(authorized.ids),
   ]);
+
+  let baselines = 0;
+  await mapWithConcurrency(authorized.ids, 5, async (universeId) => {
+    const visits = detailsResult.records.get(universeId)?.visits;
+    if (visits === undefined) return;
+    await recordDailySnapshot({
+      universeId,
+      value: visits,
+      metricKey: "visits",
+      metricLabel: "Public lifetime visits",
+      source: "games.roblox.com visits",
+      priority: 1,
+    });
+    baselines += 1;
+  });
+
   const games: Game[] = authorized.ids.map((universeId) => ({
     universeId,
-    name: details.get(universeId)?.name || `Roblox experience ${universeId}`,
-    rootPlaceId: details.get(universeId)?.rootPlaceId || undefined,
+    name: detailsResult.records.get(universeId)?.name || `Roblox experience ${universeId}`,
+    rootPlaceId: detailsResult.records.get(universeId)?.rootPlaceId || undefined,
     ownerType: authorized.owners.get(universeId),
-    thumbnailUrl: thumbnails.get(universeId),
+    thumbnailUrl: thumbnailResult.records.get(universeId)?.urls[0],
   }));
 
   return {
     connected: true,
     games,
-    message: `${games.length} authorized experience${games.length === 1 ? "" : "s"} loaded from Roblox OAuth.`,
-    source: "oauth/v1/token/resources + games/v1/games",
+    message: `${games.length} authorized experience${games.length === 1 ? "" : "s"} loaded from Roblox OAuth${baselines ? `; Day 1 baseline${baselines === 1 ? "" : "s"} recorded from public visits` : ""}.`,
+    source: "oauth/v1/token/resources + games/v1/games + thumbnails/v1",
+    diagnostics: [...authorized.diagnostics, ...detailsResult.diagnostics, ...thumbnailResult.diagnostics],
   };
 }
 
@@ -235,153 +913,210 @@ export async function loadGameContext(args: {
   token?: string;
   days: number;
 }): Promise<GameContext> {
-  const { universeId, token, days } = args;
+  const universeId = cleanUniverseId(args.universeId);
+  const days = Math.max(1, Math.min(30, Math.round(args.days) || 7));
+  const key = cacheKey(universeId, days, args.token);
+  const cached = contextCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.context;
+
   const context: GameContext = {
     universeId,
     name: "",
-    connected: Boolean(token),
-    metadata: unavailable("Connect Roblox to read universe metadata."),
-    analytics: unavailable("Connect Roblox with analytics scopes to read metrics."),
-    monetization: unavailable("Connect Roblox with monetization scopes to read revenue data."),
-    campaigns: unavailable("Connect Roblox with ads scopes to read campaign data."),
-    thumbnails: unavailable("Connect Roblox to read thumbnail impressions."),
-    tracking: unavailable("No daily tracking snapshots have been recorded for this experience."),
+    connected: Boolean(args.token),
+    metadata: unavailable("Select an authorized Roblox experience first."),
+    analytics: unavailable("Connect Roblox with universe.analytics:read to read metrics."),
+    monetization: unavailable("Connect Roblox with universe.analytics:read to read revenue metrics."),
+    campaigns: unavailable("Connect Roblox with ad.campaign:read to read campaign data."),
+    thumbnails: unavailable("Connect Roblox to read thumbnail images."),
+    thumbnailImpressions: unavailable("Connect Roblox with universe.analytics:read to read thumbnail impressions."),
+    tracking: unavailable("Select an authorized Roblox experience to start daily tracking."),
     trackingDays: days,
+    fetchedAt: new Date().toISOString(),
+  };
+  if (!universeId) return context;
+
+  const [detailsResult, thumbnailResult] = await Promise.all([
+    fetchGameDetails([universeId]),
+    fetchThumbnailImages([universeId]),
+  ]);
+  const details = detailsResult.records.get(universeId);
+  const thumbRecord = thumbnailResult.records.get(universeId);
+
+  context.name = details?.name || `Roblox experience ${universeId}`;
+  const metadataMetrics: Record<string, string | number | boolean> = {
+    universeId,
+    name: context.name,
+  };
+  if (details?.rootPlaceId) metadataMetrics.rootPlaceId = details.rootPlaceId;
+  if (details?.ownerType) metadataMetrics.ownerType = details.ownerType;
+  if (details?.ownerName) metadataMetrics.owner = details.ownerName;
+  if (details?.visits !== undefined) metadataMetrics.publicVisits = details.visits;
+  if (details?.playing !== undefined) metadataMetrics.currentlyPlaying = details.playing;
+  context.metadata = {
+    available: Boolean(details?.name),
+    status: details?.name ? "ok" : "unavailable",
+    reason: details?.name ? undefined : "Roblox public game metadata returned no record for this universe.",
+    source: "games/v1/games",
+    diagnostics: [...detailsResult.diagnostics, ...thumbnailResult.diagnostics].filter(
+      (item) => item.source === "games/v1/games",
+    ),
+    metrics: metadataMetrics,
+    series: [],
   };
 
-  if (!universeId) {
-    context.metadata = unavailable("Select a synced Roblox experience first.");
-    context.analytics = unavailable("Select a synced Roblox experience first.");
-    context.thumbnails = unavailable("Select a synced Roblox experience first.");
-    context.campaigns = unavailable("Select a synced Roblox experience first.");
-    context.monetization = unavailable("Select a synced Roblox experience first.");
-    return context;
+  const imageMetrics: Record<string, string | number | boolean> = {};
+  if (thumbRecord?.urls.length) {
+    imageMetrics.thumbnailUrl = thumbRecord.urls[0];
+    imageMetrics.imageCount = thumbRecord.urls.length;
+    thumbRecord.urls.slice(0, 5).forEach((url, index) => { imageMetrics[`imageUrl${index + 1}`] = url; });
+    imageMetrics.thumbnailState = thumbRecord.state;
   }
+  context.thumbnails = {
+    available: Boolean(thumbRecord?.urls.length),
+    status: thumbRecord?.urls.length ? "ok" : "partial",
+    reason: thumbRecord?.urls.length
+      ? "These are image URLs only. Impression metrics are requested separately from Analytics."
+      : "No completed thumbnail image URL was returned by Roblox.",
+    source: "thumbnails/v1/games/multiget/thumbnails",
+    diagnostics: thumbnailResult.diagnostics,
+    metrics: imageMetrics,
+    series: [],
+  };
 
-  const cloud = await getJson(`https://apis.roblox.com/cloud/v2/universes/${universeId}`, token);
-  const legacy = cloud.ok ? null : await getJson(`https://develop.roblox.com/v1/universes/${universeId}`, token);
-  if (cloud.ok || legacy?.ok) {
-    const payload = asRecord(cloud.data ?? legacy?.data);
-    context.name = String(payload.name ?? payload.Name ?? "Connected experience");
-    const owner = asRecord(payload.owner);
-    context.metadata = {
-      available: true,
-      source: cloud.ok ? "Open Cloud universes/{id}" : "develop universes/{id}",
-      metrics: {
-        universeId,
-        name: context.name,
-        rootPlaceId: String(payload.rootPlaceId ?? payload.RootPlaceId ?? "unavailable"),
-        ...(owner.name ? { owner: String(owner.name) } : {}),
-      },
-      series: [],
-    };
-  } else {
-    context.metadata = unavailable(`Roblox universe metadata unavailable (status ${cloud.status || legacy?.status || 0}).`);
-  }
+  let allMetricResults: MetricResult[] = [];
 
-  const thumb = await getJson(
-    `https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${universeId}&size=480x270&format=Png&isCircular=false`,
-  );
-  if (thumb.ok) {
-    const rows = Array.isArray(asRecord(thumb.data).data) ? (asRecord(thumb.data).data as unknown[]) : [];
-    const imageUrl = typeof asRecord(rows[0]).imageUrl === "string" ? String(asRecord(rows[0]).imageUrl) : "";
-    context.thumbnails = rows.length && imageUrl
-      ? {
-          available: true,
-          source: "thumbnails.roblox.com/v1/games/multiget/thumbnails",
-          metrics: { thumbnailUrl: imageUrl, thumbnailsReturned: rows.length },
-          series: [],
-        }
-      : unavailable(`Thumbnail metadata unavailable (status ${thumb.status}; ${rows.length} thumbnail(s) returned).`);
-  } else {
-    context.thumbnails = unavailable(`Thumbnail metadata unavailable (status ${thumb.status}).`);
-  }
+  if (args.token) {
+    const window = queryWindow(days);
+    const [metricResults, campaignsResult, catalogResult] = await Promise.all([
+      mapWithConcurrency(METRIC_QUERIES, 4, (query) => queryMetric(universeId, args.token as string, query, window)),
+      fetchCampaigns(universeId, args.token),
+      fetchCatalogCounts(universeId, args.token),
+    ]);
+    allMetricResults = metricResults;
 
-  if (token) {
-    const analytics = await getJson(
-      `https://apis.roblox.com/analytics-query-api/v1/universes/${universeId}/metrics`,
-      token,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          startTime: new Date(Date.now() - days * 86_400_000).toISOString(),
-          endTime: new Date().toISOString(),
-          granularity: "DAY",
-        }),
-      },
-    );
-    if (analytics.ok) {
-      context.analytics = {
-        available: true,
-        source: "analytics-query-api/v1/universes/{id}/metrics",
-        metrics: collectMetrics(analytics.data),
-        series: collectSeries(analytics.data),
-      };
-      if (context.analytics.series.length) {
-        context.tracking = {
-          available: true,
-          source: "analytics-query-api/v1/universes/{id}/metrics",
-          metrics: {
-            before: context.analytics.series[0].value,
-            after: context.analytics.series[context.analytics.series.length - 1].value,
-            snapshots: context.analytics.series.length,
-          },
-          series: context.analytics.series,
-        };
-      }
-    } else {
-      context.analytics = unavailable(
-        `Roblox analytics query unavailable (status ${analytics.status}). Check OAuth scopes or API availability.`,
-      );
+    const excludedFromAnalytics = new Set([
+      "dailyRevenue", "averageRevenuePerUser", "payingUsers",
+      "thumbnailImpressions", "thumbnailQualifiedPTR", "adPublisherImpressions",
+    ]);
+    context.analytics = groupBlock({
+      label: "Analytics",
+      source: "analytics-query-api/v1/universes/{id}/metrics",
+      results: metricResults.filter((result) => !excludedFromAnalytics.has(result.key)),
+    });
+    context.monetization = groupBlock({
+      label: "Monetization",
+      source: "analytics-query-api + developer-products + game-passes",
+      results: metricResults.filter((result) => ["dailyRevenue", "averageRevenuePerUser", "payingUsers"].includes(result.key)),
+    });
+    context.monetization.metrics = { ...context.monetization.metrics, ...catalogResult.metrics };
+    context.monetization.diagnostics = [...context.monetization.diagnostics, ...catalogResult.diagnostics];
+    if (context.monetization.reason && catalogResult.diagnostics.some((item) => item.status !== "ok")) {
+      context.monetization.status = context.monetization.available ? "partial" : "unavailable";
     }
 
-    const campaigns = await getJson(`https://ads.roblox.com/v1/campaigns?universeId=${universeId}&limit=50`, token);
-    context.campaigns = campaigns.ok
-      ? {
-          available: true,
-          source: "ads/v1/campaigns",
-          metrics: collectMetrics(campaigns.data),
-          series: collectSeries(campaigns.data),
-        }
-      : unavailable(`Ad campaign data unavailable (status ${campaigns.status}).`);
+    context.thumbnailImpressions = groupBlock({
+      label: "Thumbnail impressions",
+      source: "analytics-query-api/v1/universes/{id}/metrics",
+      results: metricResults.filter((result) => ["thumbnailImpressions", "thumbnailQualifiedPTR"].includes(result.key)),
+    });
+    context.thumbnailImpressions.reason = context.thumbnailImpressions.available
+      ? "Impression metrics come from Analytics (30-day retention). Public thumbnail URLs are a separate source."
+      : `Thumbnail image URLs may still be available, but impressions are unavailable. ${context.thumbnailImpressions.reason ?? ""}`.trim();
 
-    const payouts = await getJson(`https://groups.roblox.com/v1/universes/${universeId}/payouts`, token);
-    context.monetization = payouts.ok
-      ? {
-          available: true,
-          source: "groups/v1/universes/{id}/payouts",
-          metrics: collectMetrics(payouts.data),
-          series: collectSeries(payouts.data),
-        }
-      : unavailable(`Monetization data unavailable (status ${payouts.status}).`);
+    context.campaigns = {
+      ...campaignsResult,
+      metrics: {
+        ...campaignsResult.metrics,
+        ...Object.fromEntries(
+          metricResults
+            .filter((result) => result.key === "adPublisherImpressions" && result.latest !== undefined)
+            .map((result) => [result.key, result.latest as number]),
+        ),
+      },
+      diagnostics: [
+        ...campaignsResult.diagnostics,
+        ...metricResults.filter((result) => result.key === "adPublisherImpressions").map((result) => result.diagnostic),
+      ],
+    };
+    if (!context.campaigns.available && context.campaigns.metrics.adPublisherImpressions !== undefined) {
+      context.campaigns.available = true;
+      context.campaigns.status = "partial";
+      context.campaigns.reason = "Campaign list unavailable, but Roblox returned ad publisher impression metrics.";
+    }
+  } else {
+    const diag = diagnostic({
+      source: "oauth",
+      status: "unavailable",
+      message: "No read-only Roblox OAuth token is available.",
+      hint: "Sign in with Roblox and approve the experiences you want RoPulse AI to read.",
+    });
+    context.metadata.diagnostics.push(diag);
+    context.thumbnails.diagnostics.push(diag);
   }
 
+  const seriesByMetric = {
+    ...(context.analytics.seriesByMetric ?? {}),
+    ...(context.monetization.seriesByMetric ?? {}),
+    ...(context.thumbnailImpressions.seriesByMetric ?? {}),
+  };
+  context.analytics.seriesByMetric = seriesByMetric;
+  context.tracking = await trackingBlock({
+    universeId,
+    days,
+    metricResults: allMetricResults,
+    publicDetails: details,
+  });
+
+  contextCache.set(key, { expiresAt: Date.now() + CONTEXT_CACHE_MS, context });
   return context;
+}
+
+function diagnosticText(item: SourceDiagnostic): string {
+  const parts = [
+    item.source,
+    item.status,
+    item.httpStatus ? `HTTP ${item.httpStatus}` : "",
+    item.code !== undefined ? `code ${item.code}` : "",
+    item.message,
+    item.hint ? `Hint: ${item.hint}` : "",
+  ].filter(Boolean);
+  return parts.join(" | ");
 }
 
 /** Compact, factual context string for the AI. Never invents a metric. */
 export function contextToPrompt(context: GameContext): string {
   function block(label: string, data: DataBlock) {
-    if (!data.available) return `${label}: unavailable — ${data.reason ?? "no data returned"}.`;
     const values = Object.entries(data.metrics)
+      .filter(([, value]) => typeof value !== "string" || !value.startsWith("https://"))
+      .map(([key, value]) => `${key}=${value}`)
+      .join("; ");
+    const imageUrls = Object.entries(data.metrics)
+      .filter(([, value]) => typeof value === "string" && value.startsWith("https://"))
       .map(([key, value]) => `${key}=${value}`)
       .join("; ");
     const series = data.series.length
-      ? ` series=${data.series.map((point) => `${point.label}:${point.value}`).join(", ")}`
+      ? ` series=${data.series.slice(0, 30).map((point) => `${point.label}:${point.value}`).join(", ")}`
       : "";
-    return `${label}: ${values || "no scalar values returned"}${series}. Source: ${data.source ?? "Roblox"}.`;
+    const diagnostics = data.diagnostics.length
+      ? ` diagnostics=${data.diagnostics.map(diagnosticText).join(" / ")}`
+      : "";
+    const status = `${label}: ${data.available ? "available" : "unavailable"} (${data.status})`;
+    const reason = data.reason ? ` reason=${data.reason}` : "";
+    const source = data.source ? ` source=${data.source}` : "";
+    const payload = [values, imageUrls].filter(Boolean).join("; ");
+    return `${status}${reason}.${payload ? ` ${payload}` : ""}${series}${source}${diagnostics}.`;
   }
 
   return [
     `Selected experience: ${context.name || "unnamed"} (universeId ${context.universeId}).`,
     `Connection: ${context.connected ? "read-only Roblox OAuth token present" : "not connected — no token available"}.`,
-    `Tracking window: Day 1 up to Day ${context.trackingDays}.`,
+    `Tracking window: Day 1 up to Day ${context.trackingDays}. Retrieved ${context.fetchedAt}.`,
     block("Universe metadata", context.metadata),
     block("Analytics", context.analytics),
     block("Monetization", context.monetization),
     block("Ad campaigns", context.campaigns),
-    block("Thumbnail impressions", context.thumbnails),
+    block("Thumbnail images", context.thumbnails),
+    block("Thumbnail impressions", context.thumbnailImpressions),
     block("Daily tracking / Before vs. After", context.tracking),
   ].join("\n");
 }

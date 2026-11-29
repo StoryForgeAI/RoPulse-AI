@@ -16,7 +16,8 @@ const SYSTEM_PROMPT = [
   "You are the diagnosis and prompt-building engine for RoPulse AI, a 100% read-only Roblox analytics product.",
   "Core rules: never suggest bots, fake players, automation, engagement manipulation, or anything that could violate Roblox Terms of Use. RoPulse AI never modifies games, campaigns, thumbnails or account settings.",
   "Tracking is Day 1 up to Day 30 depending on plan, always framed as Before vs. After. Use the server-provided read-only context as the only source of numbers.",
-  "If a metric is not present in the context, state that it is unavailable. Never invent, estimate or backfill a value.",
+  "If a metric is not present in the context, state that it is unavailable. Use the server-provided diagnostics to give the exact HTTP status, missing OAuth scope, or restricted-endpoint reason. Never invent, estimate or backfill a value.",
+  "Keep thumbnail image availability separate from thumbnail impression metrics; a 200 image URL does not mean impressions exist.",
   "Respond in GitHub-flavored markdown: use **bold**, short headings, bullet lists, inline `code` and fenced code blocks. Do not leave raw markdown markers visible.",
   "When the context contains real numeric series, you may include one fenced chart block with the language `chart` and valid JSON of the shape:",
   '```chart\n{"type":"retention","title":"Early retention","unit":"%","points":[{"label":"Day 1","value":0}]}\n```',
@@ -33,7 +34,8 @@ function unavailableSummary(context: Awaited<ReturnType<typeof loadGameContext>>
     ["Analytics", context.analytics],
     ["Monetization", context.monetization],
     ["Ad campaigns", context.campaigns],
-    ["Thumbnail impressions", context.thumbnails],
+    ["Thumbnail images", context.thumbnails],
+    ["Thumbnail impressions", context.thumbnailImpressions],
     ["Tracking", context.tracking],
   ] as const;
   return blocks
@@ -95,30 +97,57 @@ function demoAnswer(message: string, context: Awaited<ReturnType<typeof loadGame
   const analytics = context.analytics;
   const aboutHome = /home|recommend|discovery|impression|ctr/i.test(message);
   const headline = aboutHome ? "Home / Discovery diagnosis" : "Early retention diagnosis";
+  const focusKeys = aboutHome
+    ? ["uniqueUsersWithImpressions", "impressionCVR", "clickCVR", "rfyPlayThroughRate"]
+    : ["forwardD1Retention", "forwardD7Retention", "rfyDuration0To60", "averagePlayTimeMinutesPerDAU"];
   const lines = [
     `### ${headline} · ${name}`,
     analytics.available
       ? `**Analytics returned ${Object.keys(analytics.metrics).length} field(s)** from Roblox. Only those values are used below; nothing is estimated.`
-      : `**Analytics unavailable.** ${analytics.reason ?? "Roblox returned no metrics."} A Home recommendation diagnosis cannot be confirmed without impression and CTR data.`,
+      : `**Analytics unavailable.** ${analytics.reason ?? "Roblox returned no metrics."} A diagnosis cannot be confirmed without returned metrics.`,
     "",
   ];
 
-  if (analytics.available) {
-    const values = Object.entries(analytics.metrics).slice(0, 6);
-    values.forEach(([key, value]) => lines.push(`- \`${key}\`: ${value}`));
+  const focusValues = focusKeys
+    .map((key) => [key, analytics.metrics[key]] as const)
+    .filter((entry): entry is readonly [string, string | number | boolean] => entry[1] !== undefined);
+  if (focusValues.length) {
+    focusValues.forEach(([key, value]) => lines.push(`- \`${key}\`: ${value}`));
     lines.push("");
+  } else if (analytics.available) {
+    lines.push("**Focus metrics unavailable** — Roblox returned other fields, but not the ones needed for this question.", "");
   }
 
-  if (analytics.series.length >= 2) {
+  const chartKey = aboutHome
+    ? ["impressionCVR", "uniqueUsersWithImpressions", "rfyPlayThroughRate"].find((key) => (analytics.seriesByMetric?.[key]?.length ?? 0) >= 2)
+    : ["forwardD1Retention", "rfyDuration0To60", "dailyActiveUsers"].find((key) => (analytics.seriesByMetric?.[key]?.length ?? 0) >= 2);
+  const series = chartKey ? analytics.seriesByMetric?.[chartKey] ?? [] : [];
+  if (series.length >= 2) {
     const chart = {
       type: aboutHome ? "ctr" : "retention",
-      title: aboutHome ? "Discovery trend" : "Early retention trend",
+      title: aboutHome ? `Discovery trend · ${chartKey}` : `Early retention trend · ${chartKey}`,
       unit: "",
-      points: analytics.series.slice(0, 30).map((point) => ({ label: point.label, value: point.value })),
+      points: series.slice(0, 30).map((point) => ({ label: point.label, value: point.value })),
     };
     lines.push("```chart", JSON.stringify(chart), "```", "");
   } else {
-    lines.push("**Chart unavailable** — Roblox returned no numeric daily series for this experience.", "");
+    lines.push("**Chart unavailable** — Roblox returned no numeric daily series for the metrics this question needs.", "");
+  }
+
+  if (context.tracking.available) {
+    const before = context.tracking.metrics.before;
+    const after = context.tracking.metrics.after;
+    lines.push(`**Tracking baseline:** Day 1 ${before} → latest ${after} (${String(context.tracking.metrics.metric ?? "returned metric")}); ${String(context.tracking.metrics.snapshots ?? 0)} real snapshot(s).`, "");
+    if (typeof before === "number" && typeof after === "number") {
+      lines.push("```chart", JSON.stringify({
+        type: "comparison",
+        title: "Before vs. After tracking",
+        before,
+        after,
+        unit: "",
+        note: `Metric: ${String(context.tracking.metrics.metric ?? "real Roblox metric")}. No estimates.`,
+      }), "```", "");
+    }
   }
 
   lines.push(`**Unavailable:** ${unavailableSummary(context)}`);
@@ -185,7 +214,7 @@ export async function POST(request: NextRequest) {
       };
 
       try {
-        send("step", { message: "Fetching game analytics..." });
+        send("step", { message: "Checking game analytics..." });
         await pause(120);
 
         const universeId = (body.context?.universeId || "").replace(/\D/g, "").slice(0, 20);
@@ -194,9 +223,7 @@ export async function POST(request: NextRequest) {
         const promptContext = contextToPrompt(context);
         send("context", { universeId, name: context.name, connected: context.connected });
 
-        send("step", { message: "Checking retention & recommendations..." });
-        await pause(120);
-        send("step", { message: "Reading monetization, campaigns & thumbnail impressions..." });
+        send("step", { message: "Analyzing retention & discovery..." });
         await pause(120);
 
         let reply: string;
@@ -208,7 +235,7 @@ export async function POST(request: NextRequest) {
           reply = await callOpenAI(message, mode, promptContext);
         }
 
-        send("step", { message: "Building chart & fix prompt..." });
+        send("step", { message: "Generating chart & fix prompt..." });
         await pause(120);
 
         const words = reply.match(/\S+\s*/g) ?? [reply];

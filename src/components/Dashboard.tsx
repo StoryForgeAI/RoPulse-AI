@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { showToast } from "@/components/ToastHost";
+import type { DataBlock, GameContext } from "@/lib/roblox";
 import { NON_AFFILIATION } from "@/lib/site";
 import { PLAN_TRACKING_DAYS, type SessionUser } from "@/lib/session";
 
@@ -11,25 +12,7 @@ type Tab = "chat" | "analytics" | "tracking" | "thumbnail";
 type Props = { user: SessionUser; initialTab: Tab; auth?: string; reason?: string };
 type Game = { universeId: string; name: string; ownerType?: string; thumbnailUrl?: string };
 type GamesState = "loading" | "ready" | "not_connected" | "empty" | "error";
-type ContextBlock = {
-  available: boolean;
-  reason?: string;
-  source?: string;
-  metrics: Record<string, string | number>;
-  series: Array<{ label: string; value: number }>;
-};
-type GameContext = {
-  universeId: string;
-  name: string;
-  connected: boolean;
-  metadata: ContextBlock;
-  analytics: ContextBlock;
-  monetization: ContextBlock;
-  campaigns: ContextBlock;
-  thumbnails: ContextBlock;
-  tracking: ContextBlock;
-  trackingDays: number;
-};
+type ContextBlock = DataBlock;
 type ChatMessage = {
   id: number;
   role: "user" | "assistant";
@@ -76,32 +59,69 @@ const TABS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
 
 const SAMPLE_PROMPT = "Analyse my current game's analytics, and tell me why my game isnt getting any home recomandidations";
 
-const METRIC_FIELDS: Array<{ label: string; key: string; source: keyof GameContext; why: string }> = [
-  { label: "Early retention / drop-off", key: "retention", source: "analytics", why: "Day 1–7 drop-off determines whether discovery impressions can compound." },
-  { label: "Session length / playtime", key: "playtime", source: "analytics", why: "Shows whether players who stay actually reach the core loop." },
-  { label: "Home / Discovery impressions & CTR", key: "impression", source: "analytics", why: "Explains whether Roblox is showing the experience and if players click." },
-  { label: "Thumbnail impressions & CTR", key: "thumbnail", source: "thumbnails", why: "Connects artwork performance to discovery click-through." },
-  { label: "Monetization / ARPU / payouts", key: "revenue", source: "monetization", why: "Measures whether retained players support the experience economically." },
-  { label: "Ad campaign efficiency", key: "campaign", source: "campaigns", why: "Shows whether paid discovery returns retained players." },
+const METRIC_FIELDS: Array<{ label: string; keys: string[]; source: keyof GameContext; why: string }> = [
+  {
+    label: "Early retention / drop-off",
+    keys: ["forwardD1Retention", "forwardD7Retention"],
+    source: "analytics",
+    why: "Day 1–7 drop-off determines whether discovery impressions can compound.",
+  },
+  {
+    label: "Session length / playtime",
+    keys: ["averagePlayTimeMinutesPerDAU", "averageSessionLengthMinutes"],
+    source: "analytics",
+    why: "Shows whether players who stay actually reach the core loop.",
+  },
+  {
+    label: "Home / Discovery impressions & CTR",
+    keys: ["uniqueUsersWithImpressions", "impressionCVR", "clickCVR"],
+    source: "analytics",
+    why: "Explains whether Roblox is showing the experience and if players click.",
+  },
+  {
+    label: "Thumbnail impressions & CTR",
+    keys: ["thumbnailImpressions", "thumbnailQualifiedPTR"],
+    source: "thumbnailImpressions",
+    why: "Connects artwork performance to discovery click-through; separate from public image URLs.",
+  },
+  {
+    label: "Monetization / ARPU / payouts",
+    keys: ["dailyRevenue", "averageRevenuePerUser", "payingUsers"],
+    source: "monetization",
+    why: "Measures whether retained players support the experience economically.",
+  },
+  {
+    label: "Ad campaign efficiency",
+    keys: ["activeCampaigns", "servingCampaigns", "adPublisherImpressions"],
+    source: "campaigns",
+    why: "Shows campaign status and real ad publisher impressions without claiming unavailable spend data.",
+  },
 ];
 
-function findMetric(block: ContextBlock | undefined, key: string): string | number | undefined {
+function findMetric(block: ContextBlock | undefined, keys: string[]): string | number | boolean | undefined {
   if (!block?.available) return undefined;
-  const entries = Object.entries(block.metrics);
-  const exact = entries.find(([name]) => name.toLowerCase() === key.toLowerCase());
-  if (exact) return exact[1];
-  const partial = entries.find(([name]) => name.toLowerCase().includes(key.toLowerCase()) || key.toLowerCase().includes(name.toLowerCase()));
-  return partial?.[1];
+  for (const key of keys) {
+    const exact = Object.entries(block.metrics).find(([name]) => name.toLowerCase() === key.toLowerCase());
+    if (exact) return exact[1];
+  }
+  return undefined;
 }
 
-function verdictFor(block: ContextBlock | undefined, value: string | number | undefined) {
+function verdictFor(block: ContextBlock | undefined, value: string | number | boolean | undefined) {
   if (!block?.available || value === undefined) {
-    return { label: "Unavailable", tone: "critical", score: "— / 10" };
+    return { label: "Unavailable", tone: "critical", score: "—" };
   }
-  const reported = String(block.metrics.verdict ?? "").toLowerCase();
-  if (reported.includes("good") || reported.includes("strong")) return { label: "Good", tone: "good", score: String(block.metrics.score ?? "— / 10") };
-  if (reported.includes("weak") || reported.includes("critical")) return { label: "Critical", tone: "critical", score: String(block.metrics.score ?? "— / 10") };
-  return { label: "Reported", tone: "good", score: String(block.metrics.score ?? "— / 10") };
+  if (block.status === "partial") return { label: "Partial", tone: "warn", score: "—" };
+  return { label: "Live", tone: "good", score: "Roblox" };
+}
+
+function starterPrompts(game: Game | undefined, days: number): string[] {
+  const name = game?.name || "this experience";
+  return [
+    `Why is ${name} not getting Home recommendations?`,
+    `Where do players drop off in the first minute in ${name}?`,
+    `What should I fix first in ${name} based on the last ${days} days?`,
+  ];
 }
 
 function parseSse(part: string): { event: string; data: string } | null {
@@ -131,6 +151,10 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [actionStep, setActionStep] = useState<string | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const stickToBottom = useRef(true);
+  const [showJump, setShowJump] = useState(false);
 
   const [idea, setIdea] = useState("");
   const [images, setImages] = useState<string[]>([]);
@@ -205,13 +229,40 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
   const trackingDays = PLAN_TRACKING_DAYS[user.plan];
   const contextLabel = selectedGame ? `${selectedGame.name} · ${selectedGame.universeId}` : "No experience selected";
 
+  useEffect(() => {
+    if (!stickToBottom.current) return;
+    const element = threadRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [messages, actionStep]);
+
+  function scrollToBottom() {
+    const element = threadRef.current;
+    if (!element) return;
+    element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
+    stickToBottom.current = true;
+    setShowJump(false);
+  }
+
+  function handleThreadScroll() {
+    const element = threadRef.current;
+    if (!element) return;
+    const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 72;
+    stickToBottom.current = nearBottom;
+    setShowJump(!nearBottom);
+  }
+
+  function useStarterPrompt(prompt: string) {
+    setInput(prompt);
+    composerRef.current?.focus();
+  }
+
   async function runChat(message: string, mode: "answer" | "fix-prompt", assistantId?: number) {
     const update = (patch: Partial<ChatMessage>) => {
       if (assistantId === undefined) return;
       setMessages((current) => current.map((item) => (item.id === assistantId ? { ...item, ...patch } : item)));
     };
 
-    setActionStep("Fetching game analytics...");
+    setActionStep("Checking game analytics...");
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
@@ -423,68 +474,82 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               <span className="panel-hint">{selectedGame ? selectedGame.universeId : "No experience selected"}</span>
             </div>
 
-            <div className="chat-suggestions">
-              <button type="button" onClick={() => setInput(SAMPLE_PROMPT)}>Try: why no home recommendations?</button>
-              <button type="button" onClick={() => setInput("Where are players dropping off in the first minute?")}>Try: first-minute drop-off</button>
-            </div>
-
-            <div className="chat-thread" aria-live="polite">
-              {messages.length === 0 && (
-                <div className="chat-empty">
-                  <span className="chat-empty-icon">✦</span>
-                  <strong>{selectedGame ? `Working on ${selectedGame.name}` : "Select an authorized experience to begin"}</strong>
-                  <p>{selectedGame ? "Ask a growth question. The server attaches metadata, analytics, monetization, campaigns, thumbnails and tracking before answering." : gamesMessage}</p>
-                </div>
-              )}
-              {messages.map((message) => (
-                <article key={message.id} className={`chat-bubble chat-bubble--${message.role}`}>
-                  <span className="chat-role">{message.role === "user" ? "You" : "RoPulse AI"}</span>
-                  {message.role === "user" ? (
-                    <p className="chat-plain">{message.text}</p>
-                  ) : message.streaming ? (
-                    <p className="chat-plain chat-thinking">Analyzing your read-only game context…</p>
-                  ) : (
-                    <MarkdownMessage content={message.text} />
-                  )}
-                  {message.error && <p className="chat-error">{message.error}</p>}
-                  {message.offer && !message.streaming && (
-                    <button type="button" className="btn btn-secondary btn-sm chat-fix-btn" disabled={Boolean(actionStep)} onClick={() => generateFix(message)}>
-                      Generate Fix Prompt for Claude / Ropilot
-                    </button>
-                  )}
-                  {message.fixPrompt !== undefined && (
-                    <div className="chat-prompt">
-                      <div className="chat-prompt-head">
-                        <strong>Fix prompt · Claude / Ropilot</strong>
-                        <CopyButton text={message.fixPrompt} label="Copy prompt" copiedLabel="Copied" message="Fix prompt copied — paste it into Claude or Ropilot." className="btn btn-primary btn-sm" />
+            <div className="chat-thread-wrap">
+              <div className="chat-thread" ref={threadRef} onScroll={handleThreadScroll} aria-live="polite">
+                {messages.length === 0 && (
+                  <div className="chat-empty">
+                    <span className="chat-empty-icon">✦</span>
+                    <strong>{selectedGame ? `Working on ${selectedGame.name}` : "Select an authorized experience to begin"}</strong>
+                    <p>{selectedGame
+                      ? `Ask a growth question. RoPulse AI will read the last ${trackingDays} days of real Roblox data and clearly flag anything Roblox did not return.`
+                      : gamesMessage}
+                    </p>
+                    {selectedGame && (
+                      <div className="chat-starter-prompts">
+                        {starterPrompts(selectedGame, trackingDays).map((prompt) => (
+                          <button key={prompt} type="button" onClick={() => useStarterPrompt(prompt)}>{prompt}</button>
+                        ))}
                       </div>
-                      <pre>{message.fixPrompt}</pre>
-                    </div>
-                  )}
-                </article>
-              ))}
+                    )}
+                  </div>
+                )}
+                {messages.map((message) => (
+                  <article key={message.id} className={`chat-bubble chat-bubble--${message.role}`}>
+                    <span className="chat-role">{message.role === "user" ? "You" : "RoPulse AI"}</span>
+                    {message.role === "user" ? (
+                      <p className="chat-plain">{message.text}</p>
+                    ) : message.streaming ? (
+                      <p className="chat-plain chat-thinking">Reading the selected experience’s live Roblox context…</p>
+                    ) : (
+                      <MarkdownMessage content={message.text} />
+                    )}
+                    {message.error && <p className="chat-error">{message.error}</p>}
+                    {message.offer && !message.streaming && (
+                      <button type="button" className="btn btn-secondary btn-sm chat-fix-btn" disabled={Boolean(actionStep)} onClick={() => generateFix(message)}>
+                        Generate Fix Prompt for Claude / Ropilot
+                      </button>
+                    )}
+                    {message.fixPrompt !== undefined && (
+                      <div className="chat-prompt">
+                        <div className="chat-prompt-head">
+                          <strong>Fix prompt · Claude / Ropilot</strong>
+                          <CopyButton text={message.fixPrompt} label="Copy prompt" copiedLabel="Copied" message="Fix prompt copied — paste it into Claude or Ropilot." className="btn btn-primary btn-sm" />
+                        </div>
+                        <pre>{message.fixPrompt}</pre>
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+              {showJump && (
+                <button type="button" className="chat-jump" onClick={scrollToBottom}>↓ Jump to latest</button>
+              )}
             </div>
 
             {actionStep && (
               <div className="ws-action-box" role="status" aria-live="polite">
                 <span className="ws-action-spinner" />
-                <div><strong>RoPulse AI is working</strong><span>{actionStep}</span></div>
+                <div><strong>Working</strong><span>{actionStep}</span></div>
               </div>
             )}
 
             <div className="chat-composer">
               <textarea
+                ref={composerRef}
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); } }}
-                placeholder="Analyse my current game's analytics…"
+                placeholder={selectedGame ? `Ask about ${selectedGame.name}…` : "Connect an experience to begin…"}
                 aria-label="Ask RoPulse AI"
                 rows={2}
               />
               <div className="chat-composer-footer">
-                <span className="composer-oauth">Roblox OAuth · authorized experiences</span>
+                <div className="composer-context" aria-label="Active chat context">
+                  <span><b>Account</b> {user.demo ? "Demo workspace" : `Roblox · ${user.username}`}</span>
+                  <span><b>Experience</b> {selectedGame ? `${selectedGame.name} · ${selectedGame.universeId}` : "None selected"}</span>
+                </div>
                 <label className="composer-select">
-                  <span>Experience</span>
+                  <span>Change experience</span>
                   <select value={selectedId} onChange={(event) => setSelectedId(event.target.value)} aria-label="Chat experience context">
                     {games.length ? games.map((game) => <option key={game.universeId} value={game.universeId}>{game.name}</option>) : <option value="">No experience selected</option>}
                   </select>
@@ -507,8 +572,9 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
             <div className="metric-grid">
               {METRIC_FIELDS.map((field) => {
                 const block = gameContext?.[field.source] as ContextBlock | undefined;
-                const value = findMetric(block, field.key);
+                const value = findMetric(block, field.keys);
                 const verdict = verdictFor(block, value);
+                const failed = block?.diagnostics.filter((item) => item.status !== "ok") ?? [];
                 return (
                   <article key={field.label} className="metric-card">
                     <div className="metric-card-top">
@@ -516,11 +582,17 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
                       <span className={`verdict verdict--${verdict.tone}`}>{verdict.label}</span>
                     </div>
                     <div className="metric-value">{value !== undefined ? String(value) : "—"}</div>
-                    <div className="metric-score"><span className="metric-score-label">Quality</span><strong>{verdict.score}</strong></div>
+                    <div className="metric-score"><span className="metric-score-label">Status</span><strong>{verdict.score}</strong></div>
                     <p className="metric-why">
                       <span>Why it matters</span>
                       {block?.available ? field.why : `Unavailable — ${block?.reason ?? "select an authorized experience"}.`}
                     </p>
+                    {(block?.reason || failed.length > 0) && (
+                      <p className="metric-diagnostic">
+                        <span>Diagnostics</span>
+                        {block?.reason || failed.map((item) => `${item.source}${item.httpStatus ? ` · HTTP ${item.httpStatus}` : ""}: ${item.message}${item.hint ? ` ${item.hint}` : ""}`).join(" · ")}
+                      </p>
+                    )}
                     {block?.source && <small className="metric-source">{block.source}</small>}
                   </article>
                 );
@@ -540,12 +612,19 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
             </div>
 
             {gameContext?.tracking.available ? (
-              <div className="tracking-summary">
-                <article><span>Before</span><strong>{String(gameContext.tracking.metrics.before ?? "—")}</strong><small>{gameContext.tracking.series.length} snapshots</small></article>
-                <article className="tracking-arrow" aria-hidden="true">→</article>
-                <article><span>After</span><strong>{String(gameContext.tracking.metrics.after ?? "—")}</strong><small>Latest returned value</small></article>
-                <article className="tracking-delta"><span>Source</span><strong>Live</strong><small>{gameContext.tracking.source}</small></article>
-              </div>
+              <>
+                <div className="tracking-summary">
+                  <article><span>Before · {String(gameContext.tracking.metrics.baselineDate ?? "Day 1")}</span><strong>{String(gameContext.tracking.metrics.before ?? "—")}</strong><small>Day 1 real baseline</small></article>
+                  <article className="tracking-arrow" aria-hidden="true">→</article>
+                  <article><span>After · {String(gameContext.tracking.metrics.latestDate ?? "latest")}</span><strong>{String(gameContext.tracking.metrics.after ?? "—")}</strong><small>Latest real snapshot</small></article>
+                  <article className="tracking-delta"><span>Delta</span><strong>{String(gameContext.tracking.metrics.delta ?? "—")}</strong><small>{String(gameContext.tracking.metrics.deltaPercent ?? "—")} · {String(gameContext.tracking.metrics.metric ?? "returned metric")}</small></article>
+                </div>
+                <p className="tracking-note">
+                  {gameContext.tracking.diagnostics.map((item) => item.message).join(" ")} {String(gameContext.tracking.metrics.persistence ?? "")}.
+                  Snapshots are read-only Roblox values, never estimates.
+                  {gameContext.tracking.reason ? ` ${gameContext.tracking.reason}` : ""}
+                </p>
+              </>
             ) : (
               <div className="ws-empty-state">
                 <strong>No tracking snapshots yet</strong>
@@ -558,7 +637,7 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               {Array.from({ length: 30 }, (_, index) => index + 1).map((day) => (
                 <div key={day} className={`day-cell${day > trackingDays ? " is-locked" : ""}`} title={day > trackingDays ? "Upgrade to unlock" : `Day ${day}`}>
                   <span>D{day}</span>
-                  <strong>{gameContext?.tracking.series[day - 1]?.value ?? "—"}</strong>
+                  <strong>{gameContext?.tracking.series.find((point) => point.label === `D${day}`)?.value ?? "—"}</strong>
                 </div>
               ))}
             </div>
@@ -575,6 +654,20 @@ export function Dashboard({ user, initialTab, auth, reason }: Props) {
               <p>Describe a high-CTR concept. Game-specific facts come only from the selected Roblox experience.</p>
               <span className="panel-hint">Beta credits apply</span>
             </div>
+
+            {gameContext?.thumbnails.available && (
+              <div className="thumb-source">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={String(gameContext.thumbnails.metrics.thumbnailUrl ?? "")} alt={`Current Roblox thumbnail for ${selectedGame?.name ?? "the selected experience"}`} />
+                <div>
+                  <strong>Current Roblox thumbnail image</strong>
+                  <p>Image URL returned by Roblox. Impression metrics are a separate Analytics source and are only shown when Roblox returns them.</p>
+                  <small>{gameContext.thumbnailImpressions.available
+                    ? `Impressions available: ${Object.entries(gameContext.thumbnailImpressions.metrics).filter(([key]) => key !== "metricCount").map(([key, value]) => `${key}=${value}`).join(" · ")}`
+                    : `Impressions unavailable — ${gameContext.thumbnailImpressions.reason ?? "no analytics returned"}`}</small>
+                </div>
+              </div>
+            )}
 
             <div className="thumb-composer">
               <textarea rows={2} value={idea} onChange={(event) => setIdea(event.target.value)} placeholder="e.g. neon obstacle course with one readable hero mid-jump" aria-label="Thumbnail concept description" />

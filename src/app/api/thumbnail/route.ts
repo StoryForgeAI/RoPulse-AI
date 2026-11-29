@@ -54,12 +54,28 @@ export async function POST(request: NextRequest) {
       })
     : null;
   const gameFacts = gameContext ? `\n\nRead-only game context:\n${contextToPrompt(gameContext)}` : "";
+  const contextForClient = gameContext ? {
+    universeId: gameContext.universeId,
+    name: gameContext.name,
+    connected: gameContext.connected,
+    thumbnails: gameContext.thumbnails,
+    thumbnailImpressions: gameContext.thumbnailImpressions,
+    diagnostics: [
+      ...gameContext.metadata.diagnostics,
+      ...gameContext.thumbnails.diagnostics,
+      ...gameContext.thumbnailImpressions.diagnostics,
+      ...gameContext.analytics.diagnostics,
+      ...gameContext.monetization.diagnostics,
+      ...gameContext.campaigns.diagnostics,
+    ],
+  } : null;
 
   if (!process.env.OPENAI_API_KEY) {
     return withRefresh(NextResponse.json({
       images: [],
       concepts: demoConcepts(idea),
       demo: true,
+      context: contextForClient,
       note: "Beta demo preview — add OPENAI_API_KEY and OPENAI_IMAGE_MODEL to generate real images.",
     }));
   }
@@ -101,7 +117,7 @@ export async function POST(request: NextRequest) {
       return withRefresh(NextResponse.json({ error: "Image generation returned no image." }, { status: 502 }));
     }
 
-    return withRefresh(NextResponse.json({ images, concepts: [], demo: false }));
+    return withRefresh(NextResponse.json({ images, concepts: [], demo: false, context: contextForClient }));
   } catch {
     return withRefresh(NextResponse.json(
       { error: "Could not reach the image provider. Check OPENAI_API_KEY and OPENAI_IMAGE_MODEL." },

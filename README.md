@@ -15,10 +15,11 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 - One-step Roblox OAuth v2.0 sign-in with exact Redirect URLs; Roblox itself handles personal and group experience approval
 - Authenticated left-sidebar workspace with active navigation, collapse/desktop and mobile drawer, user context, authorized experience selector, `Refresh / Sync Games`, and Logout
 - Real read-only game context fetched server-side from the universes granted during OAuth; no manual Universe ID entry, no placeholder games and no invented metrics
-  - **Chat** — streams live action status, renders real markdown/structured SVG charts, and offers a one-click “Generate Fix Prompt for Claude / Ropilot”
-  - **Analytics** — curated, verdict-driven metric cards built only from returned Roblox fields, with explicit unavailable states
-  - **Tracking** — live daily series from Day 1 up to Day 30, plan-gated, with Before / After deltas
-  - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation with game context and a demo fallback
+  - Every source returns structured diagnostics (status, HTTP status, Roblox code, reason and next step) so `403`, `404` and missing scopes are explained exactly instead of appearing as empty data
+  - **Chat** — conversational layout with auto-scroll/jump-to-latest, selected-game starter prompts, compact working status, real markdown/structured SVG charts, and a one-click “Generate Fix Prompt for Claude / Ropilot”
+  - **Analytics** — curated metric cards built only from normalized Roblox fields, with explicit unavailable/error reasons by source
+  - **Tracking** — a real Day 1 baseline is recorded on game sync or first view, then daily read-only snapshots build a plan-gated Before / After series up to Day 30
+  - **Thumbnail & Icon Generate (`BETA`)** — high-CTR concepts via OpenAI image generation, with the current Roblox image URL shown separately from impression metrics returned by Analytics
 - Complete Privacy Policy and Terms of Service with legal placeholders
 
 `BETA` appears only on Thumbnail & Icon Generate. There is no site-wide BETA badge.
@@ -34,9 +35,9 @@ Built with **Next.js App Router**, **TypeScript**, and **plain CSS** (design tok
 | `/api/auth/roblox/login` | Starts Roblox OAuth or the local demo flow |
 | `/api/auth/roblox/callback` | Handles `code` / `state`, exchanges tokens when configured, sets session and encrypted OAuth cookies |
 | `/api/auth/logout` | Clears session/OAuth cookies and returns to `/login` |
-| `/api/roblox/universes` | Lists only the experiences granted in Roblox OAuth via `POST /oauth/v1/token/resources` |
-| `/api/roblox/context` | Loads read-only metadata, analytics, monetization, campaigns, thumbnails and tracking for one experience |
-| `/api/chat` | Streams status/answer events; server attaches full game context before calling OpenAI |
+| `/api/roblox/universes` | Lists only the experiences granted in Roblox OAuth via `POST /oauth/v1/token/resources`; records the initial public-visit tracking baseline |
+| `/api/roblox/context` | Loads normalized metadata, analytics, monetization, campaigns, thumbnail images, thumbnail impressions and daily tracking with per-source diagnostics |
+| `/api/chat` | Streams status/answer events; server attaches full game context and exact unavailable reasons before calling OpenAI |
 | `/api/thumbnail` | Server-side OpenAI image generation with game context and demo concept fallback |
 | `/privacy` | Privacy Policy |
 | `/tos` | Terms of Service |
@@ -59,7 +60,9 @@ Demo flow without credentials:
 2. Click **Sign in with Roblox**
 3. A read-only demo session is created and you land on `/dashboard`
 
-Without OAuth credentials the dashboard intentionally has **no connected account and no games**. If Roblox returns no granted experiences, the workspace tells you to reconnect and approve experience access in the Roblox authorization screen — it never asks for a Universe ID. The AI states which metrics are unavailable instead of inventing numbers. Chat answers, fix prompts and thumbnail concepts use deterministic fallbacks when OpenAI keys are missing. Add the variables below to enable live providers.
+Without OAuth credentials the dashboard intentionally has **no connected account and no games**. If Roblox returns no granted experiences, the workspace tells you to reconnect and approve experience access in the Roblox authorization screen — it never asks for a Universe ID. The AI states which metrics are unavailable, including the exact HTTP status or missing OAuth scope from server diagnostics, instead of inventing numbers. Chat answers, fix prompts and thumbnail concepts use deterministic fallbacks when OpenAI keys are missing. Add the variables below to enable live providers.
+
+Local daily snapshots are stored in `.data/tracking-snapshots.json` (gitignored). On ephemeral hosts where that file cannot be written, RoPulse AI keeps snapshots in memory and labels persistence as `memory only` in the Tracking diagnostics.
 
 ## Environment variables
 
